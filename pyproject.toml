@@ -1,0 +1,19 @@
+[project]
+name = "live-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Irfan-gitt", email = "youcanbet5@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "langchain>=1.5.2",
+    "langchain-groq>=1.2.1",
+    "langgraph>=1.2.25",
+    "python-dotenv>=1.2.4",
+]
+
+
+
+
