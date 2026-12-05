@@ -1,0 +1,93 @@
+{
+  "dataset": "seeded Gaussian noise and synthetic linear tracks",
+  "runs": [
+    {
+      "seed": 41,
+      "truth": {
+        "frequency_mhz": 1499.997318,
+        "drift_hz_s": 0.5
+      },
+      "hits": [
+        {
+          "frequency_mhz": 1499.997318,
+          "drift_hz_s": 0.516129,
+          "snr": 161.716492,
+          "id": "4b4bdb86bd2ff72ae55f1179",
+          "observation_id": "a8436e8e56922fc207a11332be5b9897824422fde08ac70ec24d5ff976b4c85a",
+          "tool": "turboSETI",
+          "tool_version": "2.3.2"
+        }
+      ],
+      "recovered": true
+    },
+    {
+      "seed": 42,
+      "truth": {
+        "frequency_mhz": 1499.997316,
+        "drift_hz_s": -0.5
+      },
+      "hits": [
+        {
+          "frequency_mhz": 1499.997316,
+          "drift_hz_s": -0.516129,
+          "snr": 162.172562,
+          "id": "a186ae55662f0fad9ae63873",
+          "observation_id": "5b4ed5925192062795d5a192754cc3ce8e0cba97191501a6826c48b1618c70cb",
+          "tool": "turboSETI",
+          "tool_version": "2.3.2"
+        }
+      ],
+      "recovered": true
+    },
+    {
+      "seed": 43,
+      "truth": {
+        "frequency_mhz": 1499.997314,
+        "drift_hz_s": 1.0
+      },
+      "hits": [
+        {
+          "frequency_mhz": 1499.997314,
+          "drift_hz_s": 1.0,
+          "snr": 214.380295,
+          "id": "eae782b2834bd460e3309325",
+          "observation_id": "8c88d243963e6022787cc52c36428e37dcdd0285f977860ff4c729c90755c318",
+          "tool": "turboSETI",
+          "tool_version": "2.3.2"
+        }
+      ],
+      "recovered": true
+    },
+    {
+      "seed": 44,
+      "truth": null,
+      "hits": [],
+      "recovered": false
+    },
+    {
+      "seed": 45,
+      "truth": null,
+      "hits": [],
+      "recovered": false
+    },
+    {
+      "seed": 46,
+      "truth": null,
+      "hits": [],
+      "recovered": false
+    }
+  ],
+  "detector": "turboSETI",
+  "max_drift_hz_s": 2,
+  "min_snr": 25,
+  "match_tolerance_hz": 4.1,
+  "match_tolerance_hz_s": 0.07,
+  "tp": 3,
+  "fp": 0,
+  "fn": 0,
+  "precision": 1.0,
+  "recall": 1.0,
+  "f1": 1.0,
+  "noise_scan_false_positive_rate": 0.0,
+  "elapsed_seconds": 82.39443439999997
+}
