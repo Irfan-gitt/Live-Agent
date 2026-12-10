@@ -1,0 +1,53 @@
+name: SENTINEL checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MPLBACKEND: Agg
+      SENTINEL_TEST_PG_DSN: postgresql://sentinel:ci-ephemeral@127.0.0.1:5432/sentinel
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: ci-ephemeral
+          POSTGRES_DB: sentinel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinel -d sentinel"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install locked Python tools
+        run: |
+          python3 -m pip install --only-binary=:all: uv==0.12.18
+          uv python install 3.11
+          uv sync --locked --extra science --extra postgres --no-build
+      - name: Check package advisories
+        run: uv audit --locked
+      - name: Lint and test
+        run: |
+          uv run --no-sync ruff check src tests
+          uv run --no-sync pytest -q
+          node --check src/sentinel/dashboard/static/app.js
+      - name: Validate container configuration
+        run: docker compose config --quiet
+      - name: Build and check service health
+        run: |
+          docker compose up --build --detach --wait --wait-timeout 120
+          curl --fail --silent http://127.0.0.1:8000/health
+      - name: Stop CI service
+        if: always()
+        run: docker compose down --volumes

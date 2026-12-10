@@ -1,18 +1,55 @@
 [project]
 name = "live-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "SENTINEL radio technosignature search and evidence-based investigation service"
 readme = "README.md"
 authors = [
     { name = "Irfan-gitt", email = "youcanbet5@gmail.com" }
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
     "langchain>=1.5.2",
     "langchain-groq>=1.2.1",
     "langgraph>=1.2.25",
+    "mcp>=1.20,<2",
     "python-dotenv>=1.2.4",
+    "uvicorn>=0.55.0",
 ]
+
+[project.optional-dependencies]
+pretrained = ["torch>=2.6"]
+science = [
+    "blimpy==2.1.4",
+    "h5py>=3.16.0",
+    "matplotlib>=3.10.6",
+    "numpy<2",
+    "scipy>=1.17.1",
+    "setuptools>=84.1.0",
+    "turbo-seti==2.3.2",
+]
+postgres = [
+    "psycopg[binary]>=3,<4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 
 
