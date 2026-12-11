@@ -29,6 +29,18 @@ with open("resturant/data/tables.csv", newline="") as file:
             row["location"]
         ))
 
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS reservations (
+        booking_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_number TEXT NOT NULL,
+        customer_name TEXT NOT NULL,
+        party_size INTEGER NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        FOREIGN KEY (table_number)
+            REFERENCES restaurant_tables(table_number)
+    )
+""")
 
 conn.commit()
 conn.close()
