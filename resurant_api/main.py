@@ -89,3 +89,27 @@ def book_seat(request: BookingRequest):
         )
         return {"booking_id": reservation.lastrowid, "table_number": table[0],
                 "start_time": start, "end_time": end}
+
+
+@app.get("/menu", operation_id="get_menu")
+def get_menu(query: str = ""):
+    """Search menu items by name, alias or category."""
+
+    term = query.strip().casefold()
+
+    with MENU.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+
+        results = []
+
+        for row in reader:
+            if row["record_type"] != "menu":
+                continue
+
+            if any(
+                term in row[key].casefold()
+                for key in ("name", "spoken_aliases", "category")
+            ):
+                results.append(row)
+
+    return results
