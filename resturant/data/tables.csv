@@ -1,0 +1,11 @@
+table_number,capacity,location
+T01,2,Indoor
+T02,2,Indoor
+T03,4,Indoor
+T04,4,Indoor
+T05,4,Window
+T06,4,Window
+T07,6,Outdoor
+T08,6,Outdoor
+T09,8,Indoor
+T10,10,Private
