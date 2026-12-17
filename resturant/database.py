@@ -3,7 +3,8 @@ import csv
 
 
 conn = sqlite3.connect("resturant.db")
-
+conn.execute("PRAGMA foreign_keys = ON")
+conn.execute("BEGIN IMMEDIATE")
 cursor = conn.cursor()
 
 cursor.execute("""
@@ -41,6 +42,7 @@ cursor.execute("""
             REFERENCES restaurant_tables(table_number)
     )
 """)
+
 
 conn.commit()
 conn.close()
