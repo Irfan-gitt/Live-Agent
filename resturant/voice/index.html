@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurant · Voice reception</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f6f4eb; color: #183e33; font: 16px/1.5 "DM Sans", system-ui, sans-serif }
+  main { max-width: 680px; margin: auto; padding: 6vh 24px }
+  header, footer, nav, #wave { display: flex; align-items: center; justify-content: center; gap: 12px }
+  header, footer { justify-content: space-between; border-bottom: 1px solid #cfd5c8; padding-bottom: 16px }
+  header { font-weight: 600 }
+  time, footer { font: 14px monospace }
+  h1 { text-align: center; font: 400 clamp(36px,7vw,58px)/1.1 "Instrument Serif",Georgia,serif; letter-spacing: -1.8px; margin: 24px 0 12px }
+  #status { text-align: center; color: #51695f; margin: 0 auto 30px }
+  #wave { height: 90px; margin-top: 6vh; gap: 4px }
+  i { width: 5px; border-radius: 6px; background: #26805b; transition: height 90ms }
+  button { font: inherit; font-weight: 600; cursor: pointer; border: 1px solid #183e33; background: transparent; color: inherit; padding: 14px 26px; border-radius: 40px }
+  #call { color: white; background: #174e3c }
+  #call.active { background: #a83729; border-color: #a83729 }
+  button:hover { filter: brightness(1.16) }
+  footer { margin-top: 7vh }
+  #log { max-height: 32vh; overflow: auto; padding: 0 6px }
+  #log b { display: block; font-size: 13px; color: #577365 }
+  #log p { margin: 18px 0 }
+</style>
+<main>
+  <header>Restaurant reception <time id="timer">00:00</time></header>
+  <div id="wave" aria-hidden="true"></div>
+  <h1>How can we help?</h1>
+  <p role="status" id="status">Call to ask about the menu or reserve a table.</p>
+  <nav><button id="mute" hidden>Mute</button><button id="call">Start call</button></nav>
+  <footer>Live transcript <span>English</span></footer>
+  <div id="log" role="log"></div>
+  <audio id="speaker" autoplay playsinline></audio>
+</main>
+<script>
+const select = id => document.getElementById(id)
+const call = select('call'), mute = select('mute'), speaker = select('speaker')
+const statusLine = select('status'), log = select('log'), timer = select('timer')
+const bars = Array.from({length: 41}, (_, i) => {
+  const bar = document.createElement('i')
+  bar.style.height = (6 + 54 * Math.sin(i * .45) ** 2 * Math.sin(i * Math.PI / 40)) + 'px'
+  return select('wave').appendChild(bar)
+})
+let session
+
+function message(who) {
+  const row = document.createElement('p')
+  row.appendChild(document.createElement('b')).textContent = who
+  log.appendChild(row)
+  return row.appendChild(document.createTextNode(''))
+}
+
+function receive(s, event) {
+  const {type, text} = JSON.parse(event.data)
+  if (type === 'listening') {
+    s.answer = null
+    statusLine.textContent = 'Listening…'
+  } else if (type === 'partial' || type === 'user') {
+    s.question ??= message('You')
+    s.question.data = text
+    if (type === 'user') {
+      s.question = null
+      statusLine.textContent = 'Thinking…'
+    }
+  } else if (type === 'token') {
+    s.answer ??= message('Reception')
+    s.answer.appendData(text)
+    statusLine.textContent = 'Connected · Speak anytime'
+  } else if (type === 'retry') statusLine.textContent = text
+  log.scrollTop = log.scrollHeight
+}
+
+function end(s, reason = 'Call ended') {
+  if (s !== session) return
+  session = null
+  clearInterval(s.clock)
+  clearTimeout(s.timeout)
+  s.abort.abort()
+  s.mic?.getTracks().forEach(track => track.stop())
+  s.pc.close()
+  speaker.srcObject = null
+  mute.hidden = true
+  call.className = ''
+  call.textContent = 'Start call'
+  statusLine.textContent = reason
+}
+
+async function start() {
+  if (!navigator.mediaDevices) {
+    statusLine.textContent = 'Open this page on localhost or HTTPS to use the microphone.'
+    return
+  }
+  const pc = new RTCPeerConnection()
+  const s = session = {pc, abort: new AbortController()}
+  log.replaceChildren()
+  timer.textContent = '00:00'
+  call.textContent = 'End call'
+  call.className = 'active'
+  statusLine.textContent = 'Allow microphone access to connect…'
+  try {
+    const mic = await navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}
+    })
+    if (session !== s) return mic.getTracks().forEach(track => track.stop())
+    s.mic = mic
+    statusLine.textContent = 'Connecting…'
+    s.timeout = setTimeout(() => end(s, 'Connection timed out. Please try again.'), 20000)
+    pc.addTrack(mic.getAudioTracks()[0], mic)
+    pc.ontrack = e => {
+      if (session !== s) return
+      speaker.srcObject = new MediaStream([e.track])
+      speaker.play().catch(() => { speaker.controls = true })
+    }
+    pc.onconnectionstatechange = () => {
+      if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) end(s)
+    }
+    const channel = pc.createDataChannel('voice')
+    channel.onmessage = e => { if (session === s) receive(s, e) }
+    channel.onclose = () => end(s)
+    channel.onopen = () => {
+      if (session !== s) return
+      clearTimeout(s.timeout)
+      mute.hidden = false
+      mute.textContent = 'Mute'
+      statusLine.textContent = 'Connected · Speak anytime'
+      const started = Date.now()
+      s.clock = setInterval(() => {
+        if (channel.readyState === 'open') channel.send('ping')
+        timer.textContent = new Date(Date.now() - started).toISOString().slice(14,19)
+      }, 1000)
+    }
+    await pc.setLocalDescription(await pc.createOffer())
+    if (pc.iceGatheringState !== 'complete') {
+      await new Promise(resolve => {
+        pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve() }
+        s.abort.signal.onabort = resolve
+      })
+    }
+    const response = await fetch('/api/offer', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(pc.localDescription), signal: s.abort.signal
+    })
+    if (!response.ok) throw Error('Connection failed')
+    await pc.setRemoteDescription(await response.json())
+  } catch (error) {
+    end(s, error.name === 'NotAllowedError' ? 'Allow microphone access and try again.' : 'Check the microphone and voice server, then retry.')
+  }
+}
+call.onclick = () => session ? end(session) : start()
+mute.onclick = () => {
+  const track = session.mic.getAudioTracks()[0]
+  track.enabled = !track.enabled
+  mute.textContent = track.enabled ? 'Mute' : 'Unmute'
+}
+window.onpagehide = () => { if (session) end(session) }
+</script>
+</html>
