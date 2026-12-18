@@ -1,38 +1,158 @@
-from langchain_core.tools import tool
+import json
+from typing import Annotated
+
 import httpx
+from langchain_core.tools import tool
+from langgraph.prebuilt import InjectedState
+
+# Use the API's IPv4 listener directly and reuse connections across tool calls.
+restaurant_api = httpx.Client(base_url="http://127.0.0.1:8000", timeout=10, trust_env=False)
+
+
+def reservation_request(method, path, **kwargs):
+    try:
+        response = restaurant_api.request(method, path, **kwargs)
+    except httpx.RequestError:
+        return {"error": "Could not confirm the result. Verify the request before retrying."}
+    if response.is_error:
+        if response.status_code >= 500:
+            return {"error": "Restaurant service unavailable. Verify the request before retrying."}
+        return {"error": response.json().get("detail", "Restaurant request failed.")}
+    return response.json()
 
 
 @tool
-def check_seat_availablity(date: str, time: str, party_size: int):
-    """Checks wheather the seat is available for booking or not should call first before any booking querys"""
+def check_seat_availablity(date: str, time: str, party_size: int, table_number: str | None = None):
+    """Check live availability. Pass the requested table ID separately from the guest count."""
+    slot = {"date": date, "time": time, "party_size": party_size}
+    result = reservation_request("POST", "/availability", json={**slot, "table_number": table_number})
+    return {**slot, **result}
 
-    response = httpx.post(
-        "http://localhost:8000/availability",
-        json={
-            "date": date,
-            "time": time,
-            "party_size": party_size
-        },
-        timeout=10
+
+def last_availability(messages):
+    for message in reversed(messages):
+        if message.type != "tool":
+            continue
+        if message.name == "book_seat":
+            break
+        if message.name == "check_seat_availablity":
+            if message.status == "error":
+                break
+            return json.loads(message.content)
+    return {}
+
+
+@tool
+def book_seat(customer_name: str, date: str, time: str, party_size: int,
+              table_number: str | None = None,
+              messages: Annotated[list | None, InjectedState("messages")] = None):
+    """Reserve the exact table returned by the availability check after guest confirmation."""
+    slot = {"date": date, "time": time, "party_size": party_size}
+    if messages is not None:
+        checked = last_availability(messages)
+        if not checked.get("available") or any(checked.get(k) != v for k, v in slot.items()):
+            return {"error": "Check availability for this party and time before booking."}
+        checked_number = checked.get("table_number")
+        if not checked_number:
+            return {"error": "Availability returned no table ID. Check again before booking."}
+        if table_number and table_number.upper() != checked_number and (
+            not table_number.isdecimal() or f"T{int(table_number):02d}" != checked_number
+        ):
+            return {"error": "Check the requested table first and confirm the result with the guest."}
+        table_number = checked_number
+    return reservation_request(
+        "POST", "/bookings",
+        json={**slot, "customer_name": customer_name, "table_number": table_number},
+    )
+
+
+@tool
+def get_booking(booking_id: int, customer_name: str):
+    """Look up a reservation using its booking ID and customer name."""
+    return reservation_request("GET", f"/bookings/{booking_id}", params={"customer_name": customer_name})
+
+
+@tool
+def cancel_booking(booking_id: int, customer_name: str):
+    """Cancel an upcoming reservation after the guest confirms cancellation."""
+    return reservation_request("DELETE", f"/bookings/{booking_id}", params={"customer_name": customer_name})
+
+
+@tool
+def modify_booking(booking_id: int, customer_name: str, date: str | None = None,
+                   time: str | None = None, party_size: int | None = None, table_number: str | None = None):
+    """Change the date, time, party size or requested table for an upcoming booking."""
+    changes = {"date": date, "time": time, "party_size": party_size, "table_number": table_number}
+    return reservation_request(
+        "PATCH", f"/bookings/{booking_id}", params={"customer_name": customer_name},
+        json={key: value for key, value in changes.items() if value is not None},
+    )
+
+
+@tool
+def suggest_available_slots(date: str, time: str, party_size: int, table_number: str | None = None):
+    """Find nearby available times, keeping the guest's requested table if specified."""
+    return reservation_request(
+        "POST", "/availability/suggestions",
+        json={"date": date, "time": time, "party_size": party_size, "table_number": table_number},
+    )
+
+
+@tool
+def join_waitlist(customer_name: str, contact: str, date: str, time: str, party_size: int):
+    """Join the waitlist for a full time slot with the guest's name and phone or email."""
+    return reservation_request(
+        "POST", "/waitlist",
+        json={"customer_name": customer_name, "contact": contact, "date": date,
+              "time": time, "party_size": party_size},
+    )
+
+
+@tool
+def leave_waitlist(waitlist_id: int, customer_name: str):
+    """Remove a guest from the waitlist using their waitlist ID and name."""
+    return reservation_request(
+        "DELETE", f"/waitlist/{waitlist_id}", params={"customer_name": customer_name}
+    )
+
+
+@tool
+def restaurant_info():
+    """Look up restaurant hours, address, parking, services and policies."""
+    return reservation_request("GET", "/restaurant-info")
+
+
+@tool
+def human_handoff(customer_name: str, contact: str, reason: str):
+    """Queue a staff follow-up for allergies, complaints or complex requests using a phone or email."""
+    return reservation_request(
+        "POST", "/handoffs",
+        json={"customer_name": customer_name, "contact": contact, "reason": reason},
+    )
+
+
+@tool
+def menu(query: str = ""):
+    """Leave query empty for today's menu overview. Search a dish, category or preference for details."""
+
+    query = query.strip()
+    response = restaurant_api.get(
+        "/menu",
+        params={"query": query},
+        timeout=60
     )
 
     response.raise_for_status()
-    return response.json()
+    dishes = response.json()
+    if not query:
+        examples = {}
+        for dish in dishes:
+            if dish["available"] == "yes":
+                examples.setdefault(
+                    dish["category"], f"{dish['name']} (INR {dish['price_inr']})"
+                )
+        return {"available_examples_by_category": examples}
 
-
-@tool
-def book_seat(customer_name: str, date: str, time: str, party_size: int):
-    """Books the seat for the given date, time and party size should call after check_seat_availablity tool"""
-
-    response = httpx.post("http://localhost:8000/bookings",
-                          json={
-                              "customer_name": customer_name,
-                              "date": date,
-                              "time": time,
-                              "party_size": party_size
-                          },
-                          timeout=10
-                          )
-
-    response.raise_for_status()
-    return response.json()
+    fields = ("name", "price_inr", "description", "diet", "allergens",
+              "spice_level_0_3", "available")
+    return [{key: dish[key] for key in fields} for dish in dishes[:5]]
