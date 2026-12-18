@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurant · Staff desk</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#203c35;background:#f6f6f0;font:15px/1.5 "DM Sans",system-ui,sans-serif}
+header{background:#143f35;color:white;padding:19px 5%;display:flex;align-items:center;justify-content:space-between}
+header strong{font:26px Georgia,serif}
+main{max-width:1240px;margin:36px auto;padding:0 5%}
+h1{font:42px Georgia,serif;letter-spacing:-1px;margin:0}
+h2{font:26px Georgia,serif;margin:0 0 16px}
+button,input,select{font:inherit;padding:10px 15px;border:1px solid #c8d4ce;border-radius:9px;background:white;color:inherit}
+button{cursor:pointer;font-weight:600;font-size:14px}
+button:hover{filter:brightness(.94)}
+button:disabled{opacity:.55;cursor:wait}
+.primary{background:#18634f;color:white;border-color:#18634f}
+.danger{color:#a93c2a}
+#logout{background:transparent}
+.row,nav,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row{justify-content:space-between}
+nav{border-bottom:1px solid #cbd5cf;margin:24px 0;gap:18px}
+nav button{padding:12px 0;background:none;border:none;border-radius:0;color:#61716b;border-bottom:3px solid transparent}
+nav .selected{color:#145a44;border-color:#145a44}
+small{color:#60726b;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(238px,1fr));gap:16px}
+article,dialog,#login{background:white;border-radius:16px;border:1px solid #dce3da;padding:20px;overflow-wrap:anywhere}
+article{display:flex;flex-direction:column;gap:9px;margin-bottom:12px}
+.grid article{margin:0;min-height:206px}
+article .actions{margin-top:auto;padding-top:8px}
+article strong{font-size:19px}
+.tag{font-size:13px;font-weight:600;border-radius:20px;background:#e2f3e6;padding:4px 10px;color:#146048}
+.busy{background:#fff0d6;color:#90500a}
+.off{background:#ececec;color:#595959}
+#login,dialog{width:min(410px,96%);color:inherit}
+#login{margin:12vh auto}
+dialog::backdrop{background:#102a2466}
+label{display:grid;gap:5px;margin-bottom:14px;font-size:14px;font-weight:600}
+input,select{width:100%;min-width:0;font-weight:400}
+[role=alert]{color:#a73823;margin:10px 0}
+[hidden]{display:none!important}
+@media(max-width:540px){nav{gap:10px}nav button{font-size:12px}h1{font-size:34px}main{margin-top:24px}}
+</style>
+<header><strong>Restaurant / Staff</strong><button id="logout" hidden>Sign out</button></header>
+<main>
+  <form id="login">
+    <h2>Staff sign in</h2>
+    <label>Password<input type="password" id="password" autocomplete="current-password" required></label>
+    <button class="primary">Sign in</button>
+  </form>
+  <div role="alert" id="error"></div>
+  <section id="desk" hidden>
+    <div class="row">
+      <div><h1>Service desk</h1><small id="summary"></small></div>
+      <div class="actions"><button id="reserve">New reservation</button><button class="primary" id="add">+ Add table</button></div>
+    </div>
+    <nav id="tabs"></nav>
+    <div id="items"></div>
+  </section>
+</main>
+<dialog id="editor">
+  <form id="edit"><h2 id="title"></h2><div id="fields"></div><div id="problem" role="alert"></div>
+    <div class="actions"><button type="button" id="close">Back</button><button class="primary" id="save">Save</button></div>
+  </form>
+</dialog>
+<script>
+const $ = id => document.getElementById(id)
+let password = '', tab = 'tables', data, revision = 0
+const labels = {tables:'Tables', bookings:'Reservations', waitlist:'Waitlist', handoffs:'Staff requests'}
+const stamp = value => value.slice(0,16).replace('T',' · ')
+const active = b => b.start_time <= data.now
+function element(parent, type, text='', style='') {
+  const node = document.createElement(type)
+  node.className = style
+  node.textContent = text
+  return parent.appendChild(node)
+}
+function button(parent, label, click, style='') {
+  element(parent,'button',label,style).onclick = click
+}
+async function api(path, method='GET', body) {
+  const headers = {'Content-Type':'application/json'}
+  if (path.startsWith('/admin/')) headers.Authorization = 'Bearer ' + password
+  const res = await fetch(path,{method,headers,body:JSON.stringify(body),cache:'no-store'})
+  const result = await res.json()
+  if (!res.ok) throw Error(Array.isArray(result.detail) ? result.detail[0].msg : result.detail)
+  return result
+}
+async function refresh() {
+  const current = ++revision
+  try {
+    const snapshot = await api('/admin/overview')
+    if (current !== revision) return
+    data = snapshot
+    $('error').textContent = ''
+    $('login').hidden = true
+    $('desk').hidden = $('logout').hidden = false
+    render()
+  } catch (e) {
+    if (current === revision) $('error').textContent = e.message
+  }
+}
+$('login').onsubmit = async e => {
+  e.preventDefault()
+  password = $('password').value
+  await refresh()
+  $('password').value = ''
+  if (!$('login').hidden) password = ''
+  else watchChanges()
+}
+$('logout').onclick = () => location.reload()
+async function watchChanges() {
+  while (password) {
+    try {
+      const response = await fetch('/admin/changes', {headers:{Authorization:'Bearer '+password}})
+      if (response.status === 401 || response.status === 403) return location.reload()
+      if (!response.ok) throw Error('Live updates unavailable')
+      const reader = response.body.getReader()
+      while (!(await reader.read()).done) await refresh()
+    } catch {
+      $('error').textContent = 'Live updates disconnected. Reconnecting…'
+    }
+    await new Promise(resolve => setTimeout(resolve,2000))
+  }
+}
+
+function form(title, fields, submit) {
+  $('title').textContent = title
+  $('problem').textContent = ''
+  $('fields').replaceChildren()
+  for (const [key,label,value,type='text'] of fields) {
+    const input = element(element($('fields'),'label',label),type === 'select'?'select':'input')
+    if (type !== 'select') input.type = type
+    input.name = key
+    input.required = type !== 'checkbox' && type !== 'select'
+    if (type === 'checkbox') input.checked = !!value
+    else if (type === 'select') {
+      input.add(new Option('Any available table',''))
+      for (const table of data.tables.filter(t => t.enabled)) {
+        input.add(new Option(table.table_number+' · '+table.capacity+' seats',table.table_number))
+      }
+      input.value = value ?? ''
+    } else input.value = value ?? ''
+    if (type === 'number') input.min = 1
+    if (key === 'table_number' && type === 'text') input.pattern = '[A-Za-z0-9_\\-]{1,24}'
+  }
+  $('edit').onsubmit = async event => {
+    event.preventDefault()
+    $('save').disabled = true
+    try {
+      const values = Object.fromEntries(new FormData(event.target))
+      if (values.table_number === '') delete values.table_number
+      await submit(values)
+      $('editor').close()
+      await refresh()
+    } catch (e) { $('problem').textContent = e.message }
+    finally { $('save').disabled = false }
+  }
+  $('editor').showModal()
+}
+$('close').onclick = () => $('editor').close()
+function tableForm(t) {
+  const fields = [['capacity','Seats',t?.capacity ?? 2,'number'],['location','Location',t?.location ?? 'Indoor'],
+                  ['enabled','In service',t?.enabled ?? true,'checkbox']]
+  if (!t) fields.unshift(['table_number','Table number'])
+  form(t ? 'Edit '+t.table_number : 'Add table',fields,v =>
+    api(t ? '/admin/tables/'+encodeURIComponent(t.table_number) : '/admin/tables',t?'PUT':'POST',
+        {...v,enabled:!!v.enabled}))
+}
+const guest = ['customer_name','Guest name']
+const size = ['party_size','Party size',2,'number']
+function bookingForm(b) {
+  const fields = [['date','Date (IST)',(b?.start_time ?? data.now).slice(0,10),'date'],
+                  ['time','Time (IST)',b?.start_time.slice(11,16),'time'],
+                  ['party_size','Party size',b?.party_size ?? 2,'number'],
+                  ['table_number','Table',b?.table_number,'select']]
+  if (!b) fields.unshift(guest)
+  form(b ? 'Edit reservation #'+b.booking_id : 'New reservation',fields,v =>
+    b ? api(bookingPath(b),'PATCH',v) : api('/bookings','POST',v))
+}
+const bookingPath = b => '/bookings/'+b.booking_id+'?customer_name='+encodeURIComponent(b.customer_name)
+$('reserve').onclick = () => bookingForm()
+$('add').onclick = () => tableForm()
+function action(parent,label,prompt,path,method='POST') {
+  button(parent,label,async event => {
+    if (!confirm(prompt)) return
+    event.target.disabled = true
+    try { await api(path,method); await refresh() }
+    catch (e) { $('error').textContent = e.message; event.target.disabled = false }
+  },method==='DELETE'?'danger':'primary')
+}
+function release(parent,b) {
+  action(parent,'Release table','End the visit for '+b.customer_name+' at '+b.table_number+' now?',
+         '/admin/bookings/'+b.booking_id+'/release')
+}
+function tableCard(card,t) {
+  const bookings = data.bookings.filter(b => b.table_number === t.table_number)
+  const current = bookings.find(active)
+  const next = bookings.find(b => !active(b))
+  const head = element(card,'div','','row')
+  element(head,'strong',t.table_number)
+  element(head,'span',!t.enabled?'Out of service':current?'Seated':'Free',
+          'tag '+(!t.enabled?'off':current?'busy':''))
+  element(card,'small',t.location+' · '+t.capacity+' seats')
+  if (current) element(card,'div',current.customer_name+' · '+current.party_size+' guests until '+current.end_time.slice(11,16))
+  if (next) element(card,'small','Next · '+stamp(next.start_time))
+  const actions = element(card,'div','','actions')
+  if (current) release(actions,current)
+  else if (t.enabled) button(actions,'Seat walk-in',() =>
+    form('Seat at '+t.table_number+' · 90 min',[guest,size],v =>
+      api('/admin/tables/'+encodeURIComponent(t.table_number)+'/seat','POST',v)),'primary')
+  button(actions,'Edit',()=>tableForm(t))
+  action(actions,'Delete','Remove '+t.table_number+' from service and delete it from the table list?',
+         '/admin/tables/'+encodeURIComponent(t.table_number),'DELETE')
+}
+function render() {
+  const enabled = data.tables.filter(t=>t.enabled)
+  const occupied = data.bookings.filter(active).length
+  $('summary').textContent = (enabled.length-occupied)+' of '+enabled.length+' tables free · '+
+    enabled.reduce((sum,t)=>sum+t.capacity,0)+' seats · '+stamp(data.now)+' IST'
+  $('tabs').replaceChildren()
+  for (const [key,label] of Object.entries(labels)) {
+    button($('tabs'),label+' ('+data[key].length+')',()=>{tab=key;render()},tab===key?'selected':'')
+  }
+  const items = $('items')
+  items.replaceChildren()
+  items.className = tab==='tables'?'grid':''
+  if (!data[tab].length) element(items,'p','No '+labels[tab].toLowerCase()+' to show.')
+  for (const entry of data[tab]) {
+    const card = element(items,'article')
+    if (tab==='tables') { tableCard(card,entry); continue }
+    element(card,'strong',entry.customer_name)
+    if (entry.contact) element(card,'small',entry.contact)
+    if (entry.start_time) element(card,'div',stamp(entry.start_time)+' IST · '+entry.party_size+' guests')
+    const actions = element(card,'div','','actions')
+    if (tab==='bookings') {
+      element(actions,'small','#'+entry.booking_id+' · '+entry.table_number+' · until '+entry.end_time.slice(11,16))
+      if (active(entry)) release(actions,entry)
+      else {
+        button(actions,'Edit',()=>bookingForm(entry))
+        action(actions,'Cancel','Cancel reservation #'+entry.booking_id+'?',bookingPath(entry),'DELETE')
+      }
+    } else if (tab==='waitlist') {
+      action(actions,'Remove','Remove '+entry.customer_name+' from the waitlist?',
+        '/waitlist/'+entry.waitlist_id+'?customer_name='+encodeURIComponent(entry.customer_name),'DELETE')
+    } else {
+      element(actions,'span','#'+entry.ticket_id+' · '+entry.reason)
+      action(actions,'Resolve','Mark this request resolved?','/admin/handoffs/'+entry.ticket_id+'/resolve')
+    }
+  }
+}
+</script>
+</html>
