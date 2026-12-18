@@ -1,9 +1,13 @@
 """Run the combined app on 8000, or use --port 8001 when the API already runs on 8000.
 
-From the project root, watch the agent, its tools and the API with:
+From the project root,watch the agent, its tools and the API with:
 python -m uvicorn resturant.voice.server:app --reload --reload-dir resturant --reload-dir resurant_api
 """
 
+from resurant_api.rag import search_menu
+from resurant_api.main import app
+from resturant.voice.models import STT_URL, Speaker, open_stream
+from resturant.main import new_agent
 import asyncio
 import json
 import logging
@@ -38,10 +42,6 @@ project_root = str(Path(__file__).resolve().parents[2])
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from resturant.main import new_agent
-from resturant.voice.models import STT_URL, Speaker, open_stream
-from resurant_api.main import app
-from resurant_api.rag import search_menu
 
 log = logging.getLogger(__name__)
 peers = SmallWebRTCRequestHandler(ice_servers=[])
@@ -52,7 +52,8 @@ calls = set()
 async def lifespan(application):
     key = os.getenv("CARTESIA_API_KEY", "").strip()
     if not key:
-        raise RuntimeError("Set CARTESIA_API_KEY in .env to enable voice calls.")
+        raise RuntimeError(
+            "Set CARTESIA_API_KEY in .env to enable voice calls.")
     # Pay the model loading and menu indexing cost before the first call.
     await asyncio.to_thread(search_menu, "menu", 1)
     try:
@@ -72,7 +73,8 @@ class VoiceCall(FrameProcessor):
         super().__init__()
         self.peer = peer
         self.agent = new_agent()
-        self.config = {"configurable": {"thread_id": peer.pc_id, "voice": True}}
+        self.config = {"configurable": {
+            "thread_id": peer.pc_id, "voice": True}}
         self.speaker = Speaker()
         self.listener = None
         self.reply = None
@@ -92,7 +94,8 @@ class VoiceCall(FrameProcessor):
         try:
             if self.listener is None or self.listener.done():
                 self.recognizer = await open_stream(STT_URL)
-                self.listener = asyncio.create_task(self.listen(self.recognizer))
+                self.listener = asyncio.create_task(
+                    self.listen(self.recognizer))
             await self.recognizer.send(frame.audio)
         except (OSError, WebSocketException) as error:
             self.recognition_error(error)
@@ -162,7 +165,8 @@ class VoiceCall(FrameProcessor):
             await self.speaker.stream(self.words(text), self.play)
         except (ExceptionGroup, OSError, WebSocketException) as error:
             log.warning("Voice response failed: %s", type(error).__name__)
-            self.send("retry", "Reply failed. Check any reservation before retrying.")
+            self.send(
+                "retry", "Reply failed. Check any reservation before retrying.")
 
     async def stop_reply(self):
         if self.reply:
@@ -187,7 +191,8 @@ async def run_call(peer):
     pipeline = Pipeline([transport.input(), call, transport.output()])
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
+        params=PipelineParams(audio_in_sample_rate=16000,
+                              audio_out_sample_rate=24000),
         enable_rtvi=False,
         enable_turn_tracking=False,
     )
