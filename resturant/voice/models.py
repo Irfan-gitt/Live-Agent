@@ -1,55 +1,114 @@
-"""Download verified speech models once into the project's ignored data directory."""
+"""Per-call Cartesia audio streams. The API key stays on the server."""
 
-import hashlib
-import tarfile
-import tempfile
-from pathlib import Path
-from urllib.request import urlopen
+import asyncio
+import base64
+import json
+import os
+import re
+from contextlib import suppress
+from uuid import uuid4
 
-ROOT = Path(__file__).resolve().parents[2] / "data" / "voice"
-ASR = ROOT / "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
-
-
-def download(folder, release, digest):
-    if folder.is_dir():
-        return
-    ROOT.mkdir(parents=True, exist_ok=True)
-    url = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/{release}/{folder.name}.tar.bz2"
-    print(f"Downloading {folder.name}", flush=True)
-    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
-        archive = Path(temp) / "model.tar.bz2"
-        checksum = hashlib.sha256()
-        with urlopen(url, timeout=90) as response, archive.open("wb") as output:
-            while chunk := response.read(1024 * 1024):
-                checksum.update(chunk)
-                output.write(chunk)
-        if checksum.hexdigest() != digest:
-            raise ValueError(f"Checksum mismatch for {folder.name}")
-        with tarfile.open(archive) as package:
-            package.extractall(temp, filter="data")
-        (Path(temp) / folder.name).rename(folder)
+STT_URL = (
+    "wss://api.cartesia.ai/stt/turns/websocket"
+    "?model=ink-2&encoding=pcm_s16le&sample_rate=16000"
+)
+TTS_URL = "wss://api.cartesia.ai/tts/websocket"
 
 
-def load_recognizer():
-    import sherpa_onnx as sherpa
-
-    if not ASR.is_dir():
-        raise RuntimeError(
-            "Run python -m resturant.voice.models before starting the voice server."
-        )
-    return sherpa.OnlineRecognizer.from_transducer(
-        tokens=str(ASR / "tokens.txt"),
-        encoder=str(ASR / "encoder.onnx"),
-        decoder=str(ASR / "decoder.onnx"),
-        joiner=str(ASR / "joiner.onnx"),
-        num_threads=2,
+async def open_stream(url):
+    return await connect(
+        url,
+        additional_headers={
+            "Authorization": "Bearer " + os.environ["CARTESIA_API_KEY"].strip(),
+            "Cartesia-Version": "2026-08-14",
+        },
+        open_timeout=8,
+        close_timeout=2,
+        compression=None,
     )
 
 
-if __name__ == "__main__":
-    download(
-        ASR,
-        "asr-models",
-        "c8676e5ff9ac2a85296e53ee0fd4d5fb1db6770e7a7647166eeafe349ade6834",
-    )
+class Speaker:
+    def __init__(self):
+        self.socket = None
+        self.connecting = None
+
+    def warm_up(self):
+        if self.socket is not None and self.socket.close_code is None:
+            return
+        if self.connecting is None:
+            self.connecting = asyncio.create_task(open_stream(TTS_URL))
+
+    async def close(self):
+        if self.connecting:
+            self.connecting.cancel()
+            (result,) = await asyncio.gather(self.connecting, return_exceptions=True)
+            if not isinstance(result, BaseException):
+                await result.close()
+        if self.socket:
+            await self.socket.close()
+
+    async def stream(self, words, play):
+        self.warm_up()
+        if self.connecting:
+            try:
+                self.socket = await self.connecting
+            finally:
+                self.connecting = None
+        socket = self.socket
+        context = uuid4().hex
+        config = {
+            "context_id": context,
+            "model_id": "sonic-3.6",
+            "voice": os.getenv(
+                "CARTESIA_VOICE_ID", "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"
+            ),
+            "output_format": {
+                "container": "raw",
+                "encoding": "pcm_s16le",
+                "sample_rate": 24000,
+            },
+        }
+
+        async def receive():
+            while True:
+                async with asyncio.timeout(20):
+                    event = json.loads(await socket.recv())
+                if event.get("context_id", context) != context:
+                    continue  # Late audio from an interrupted reply.
+                if event["type"] == "chunk":
+                    await play(base64.b64decode(event["data"]))
+                elif event["type"] == "done":
+                    return
+                elif event["type"] == "error":
+                    raise RuntimeError("Cartesia synthesis failed")
+
+        sent = False
+        finished = False
+        try:
+            async with asyncio.TaskGroup() as group:
+                async for text in words:
+                    text = re.sub(r"(?:₹|INR)\s*(\d+(?:\.\d+)?)", r"\1 rupees", text)
+                    text = text.replace("\u202f", " ").replace("**", "")
+                    if not text.strip():
+                        continue
+                    if not sent:
+                        group.create_task(receive())
+                    await socket.send(
+                        json.dumps({**config, "transcript": text, "continue": True})
+                    )
+                    sent = True
+                if sent:
+                    await socket.send(
+                        json.dumps({**config, "transcript": "", "continue": False})
+                    )
+            finished = True
+        finally:
+            if sent and not finished:
+                with suppress(ConnectionClosed):
+                    await socket.send(
+                        json.dumps({"context_id": context, "cancel": True})
+                    )
