@@ -1,4 +1,7 @@
+import asyncio
 import csv
+import os
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date as Date
@@ -6,7 +9,10 @@ from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints
 
 if __package__:
@@ -16,13 +22,14 @@ else:
 
 
 ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
 DATABASE = ROOT / "resturant.db"
 LOCAL_TIME = timezone(timedelta(hours=5, minutes=30))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with closing(sqlite3.connect(DATABASE)) as db:
+    with closing(sqlite3.connect(DATABASE)) as db, db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS waitlist (
                 waitlist_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,6 +48,27 @@ async def lifespan(app: FastAPI):
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(restaurant_tables)")}
+        if not columns:
+            db.execute("""CREATE TABLE restaurant_tables (
+                table_number TEXT PRIMARY KEY, capacity INTEGER NOT NULL, location TEXT NOT NULL
+            )""")
+            with MENU.with_name("tables.csv").open(encoding="utf-8-sig", newline="") as source:
+                db.executemany(
+                    "INSERT INTO restaurant_tables VALUES (:table_number, :capacity, :location)",
+                    csv.DictReader(source),
+                )
+        if "enabled" not in columns:
+            db.execute("ALTER TABLE restaurant_tables ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+        if "deleted" not in columns:
+            db.execute("ALTER TABLE restaurant_tables ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        db.execute("""CREATE TABLE IF NOT EXISTS reservations (
+            booking_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_number TEXT NOT NULL REFERENCES restaurant_tables(table_number),
+            customer_name TEXT NOT NULL, party_size INTEGER NOT NULL,
+            start_time TEXT NOT NULL, end_time TEXT NOT NULL
+        )""")
     yield
 
 
@@ -52,16 +80,26 @@ SeatTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
 VISIT = timedelta(minutes=90)
 
 
-class SeatRequest(BaseModel):
+TableNumber = Annotated[str, StringConstraints(
+    strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z0-9_-]{1,24}$"
+)]
+
+
+class VisitRequest(BaseModel):
     party_size: PartySize
     date: Date
     time: SeatTime
+
+
+class SeatRequest(VisitRequest):
+    table_number: TableNumber | int | None = None
 
 
 class BookingChanges(BaseModel):
     party_size: PartySize | None = None
     date: Date | None = None
     time: SeatTime | None = None
+    table_number: TableNumber | int | None = None
 
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -71,7 +109,8 @@ class BookingRequest(SeatRequest):
     customer_name: NonBlank
 
 
-class WaitlistRequest(BookingRequest):
+class WaitlistRequest(VisitRequest):
+    customer_name: NonBlank
     contact: NonBlank
 
 
@@ -91,7 +130,28 @@ def local_now():
     return datetime.now(LOCAL_TIME).replace(tzinfo=None)
 
 
-def find_table(db: sqlite3.Connection, request: SeatRequest, exclude_id=None):
+def requested_table(db, number, party_size):
+    """Resolve a spoken number like 4 to T04, preferring an exact inventory ID."""
+    if number is None:
+        return None, None
+    label = str(number).upper()
+    digits = label.removeprefix("T")
+    alias = f"T{int(digits):02d}" if digits.isdigit() else label
+    row = db.execute(
+        """SELECT table_number, enabled, capacity FROM restaurant_tables
+           WHERE deleted = 0 AND table_number IN (?, ?)
+           ORDER BY table_number = ? DESC LIMIT 1""", (label, alias, label)
+    ).fetchone()
+    if not row:
+        return label, f"Table {label} does not exist."
+    if not row[1]:
+        return row[0], f"Table {row[0]} is out of service."
+    if row[2] < party_size:
+        return row[0], f"Table {row[0]} seats only {row[2]} guests."
+    return row[0], None
+
+
+def find_table(db: sqlite3.Connection, request: VisitRequest, exclude_id=None, number=None):
     start = datetime.combine(request.date, time.fromisoformat(request.time))
     if start <= local_now():
         raise HTTPException(
@@ -103,14 +163,15 @@ def find_table(db: sqlite3.Connection, request: SeatRequest, exclude_id=None):
     table = db.execute(
         """
         SELECT table_number FROM restaurant_tables AS t
-        WHERE capacity >= ? AND NOT EXISTS (
+        WHERE enabled = 1 AND deleted = 0 AND capacity >= ?
+        AND (? IS NULL OR table_number = ?) AND NOT EXISTS (
             SELECT 1 FROM reservations AS r WHERE r.table_number = t.table_number
             AND r.booking_id IS NOT ?
             AND r.start_time < ? AND r.end_time > ?
         )
         ORDER BY capacity, table_number LIMIT 1
         """,
-        (request.party_size, exclude_id, end.isoformat(), start.isoformat()),
+        (request.party_size, number, number, exclude_id, end.isoformat(), start.isoformat()),
     ).fetchone()
     return table, start, end
 
@@ -119,8 +180,14 @@ def find_table(db: sqlite3.Connection, request: SeatRequest, exclude_id=None):
 def check_availability(request: SeatRequest):
     """Check for one table that fits the party for a 90-minute visit."""
     with closing(sqlite3.connect(DATABASE)) as db:
-        table, _, _ = find_table(db, request)
-        return {"available": table is not None}
+        db.execute("BEGIN")
+        number, reason = requested_table(db, request.table_number, request.party_size)
+        if reason:
+            return {"available": False, "table_number": number, "reason": reason}
+        table, _, _ = find_table(db, request, number=number)
+        if not table:
+            return {"available": False, "table_number": number, "reason": "Unavailable at this time."}
+        return {"available": True, "table_number": table[0]}
 
 
 @app.post("/bookings", status_code=201, operation_id="book_seat")
@@ -128,10 +195,13 @@ def book_seat(request: BookingRequest):
     """Reserve one available table under the customer's name."""
     with closing(sqlite3.connect(DATABASE)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        table, start, end = find_table(db, request)
+        number, reason = requested_table(db, request.table_number, request.party_size)
+        if reason:
+            raise HTTPException(409, reason)
+        table, start, end = find_table(db, request, number=number)
         if table is None:
             raise HTTPException(
-                409, "No table is available for this party and time.")
+                409, f"Table {number} is unavailable." if number else "No table is available for this party and time.")
         reservation = db.execute(
             """
             INSERT INTO reservations (table_number, customer_name, party_size, start_time, end_time)
@@ -188,7 +258,10 @@ def modify_booking(booking_id: int, customer_name: str, changes: BookingChanges)
             time=changes.time or original.strftime("%H:%M"),
             party_size=changes.party_size or booking["party_size"],
         )
-        table, start, end = find_table(db, request, exclude_id=booking_id)
+        number, reason = requested_table(db, changes.table_number, request.party_size)
+        if reason:
+            raise HTTPException(409, reason)
+        table, start, end = find_table(db, request, exclude_id=booking_id, number=number)
         if table is None:
             raise HTTPException(409, "No table available. The original booking is still valid.")
         db.execute(
@@ -216,14 +289,18 @@ def suggest_available_slots(request: SeatRequest):
 
     available = []
     with closing(sqlite3.connect(DATABASE)) as db:
+        db.execute("BEGIN")
+        number, reason = requested_table(db, request.table_number, request.party_size)
+        if reason:
+            return {"table_number": number, "times": [], "reason": reason}
         for slot in sorted(candidates, key=lambda value: abs(value - preferred)):
             candidate = request.model_copy(update={"time": slot.strftime("%H:%M")})
-            table, _, _ = find_table(db, candidate)
+            table, _, _ = find_table(db, candidate, number=number)
             if table is not None:
                 available.append(candidate.time)
                 if len(available) == 3:
                     break
-    return {"date": request.date, "party_size": request.party_size, "times": available}
+    return {"date": request.date, "party_size": request.party_size, "table_number": number, "times": available}
 
 
 @app.post("/waitlist", operation_id="join_waitlist")
@@ -233,7 +310,7 @@ def join_waitlist(request: WaitlistRequest):
         table, start, _ = find_table(db, request)
         if table is not None:
             raise HTTPException(409, "A table is available. Offer to book it instead.")
-        if not db.execute("SELECT 1 FROM restaurant_tables WHERE capacity >= ?",
+        if not db.execute("SELECT 1 FROM restaurant_tables WHERE enabled = 1 AND deleted = 0 AND capacity >= ?",
                           (request.party_size,)).fetchone():
             raise HTTPException(409, "Party exceeds single-table capacity. Offer staff assistance.")
         details = (request.customer_name, request.contact, request.party_size, start.isoformat())
@@ -290,3 +367,181 @@ def human_handoff(request: HandoffRequest):
             "INSERT INTO handoffs (customer_name, contact, reason) VALUES (?, ?, ?)", details
         )
         return {"ticket_id": ticket.lastrowid, "status": "pending"}
+
+
+@app.get("/admin", include_in_schema=False)
+def admin_panel():
+    return FileResponse(Path(__file__).with_name("admin.html"))
+
+
+def require_staff(auth: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]):
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if not password or not secrets.compare_digest(auth.credentials.encode(), password.encode()):
+        raise HTTPException(401, "Check your staff password.")
+
+
+staff = APIRouter(prefix="/admin", dependencies=[Depends(require_staff)], tags=["Staff"])
+
+
+class TableDetails(BaseModel):
+    capacity: PartySize
+    location: NonBlank
+    enabled: bool = True
+
+
+class NewTable(TableDetails):
+    table_number: TableNumber
+
+
+@staff.get("/changes")
+async def admin_changes():
+    async def events():
+        # A persistent reader observes commits from both Uvicorn processes and external SQL.
+        with closing(sqlite3.connect(DATABASE, timeout=0)) as db:
+            previous = None
+            while True:
+                try:
+                    version = db.execute("PRAGMA data_version").fetchone()[0]
+                except sqlite3.OperationalError:
+                    await asyncio.sleep(0.5)
+                    continue
+                current = (version, local_now().minute)
+                if current != previous:
+                    yield "data: refresh\n\n"
+                    previous = current
+                await asyncio.sleep(0.5)
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@staff.get("/overview")
+def overview(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    with closing(sqlite3.connect(DATABASE)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        now = local_now().isoformat()
+        return {
+            "now": now,
+            "tables": [dict(row) for row in db.execute(
+                "SELECT * FROM restaurant_tables WHERE deleted = 0 ORDER BY table_number"
+            )],
+            "bookings": [dict(row) for row in db.execute(
+                "SELECT * FROM reservations WHERE end_time > ? ORDER BY start_time", (now,)
+            )],
+            "waitlist": [dict(row) for row in db.execute(
+                "SELECT * FROM waitlist ORDER BY start_time, waitlist_id"
+            )],
+            "handoffs": [dict(row) for row in db.execute(
+                "SELECT * FROM handoffs WHERE status = 'pending' ORDER BY ticket_id"
+            )],
+        }
+
+
+@staff.post("/tables", status_code=201)
+def add_table(table: NewTable):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM restaurant_tables WHERE deleted = 0 AND table_number = ? COLLATE NOCASE",
+                      (table.table_number,)).fetchone():
+            raise HTTPException(409, "That table already exists.")
+        db.execute("""INSERT INTO restaurant_tables (table_number, capacity, location, enabled)
+                      VALUES (:table_number, :capacity, :location, :enabled)
+                      ON CONFLICT(table_number) DO UPDATE SET capacity = excluded.capacity,
+                      location = excluded.location, enabled = excluded.enabled, deleted = 0
+                      WHERE restaurant_tables.deleted = 1""", table.model_dump())
+        return table
+
+
+@staff.put("/tables/{number}")
+def edit_table(number: str, table: TableDetails):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        largest = db.execute(
+            "SELECT MAX(party_size) FROM reservations WHERE table_number = ? AND end_time > ?",
+            (number, local_now().isoformat()),
+        ).fetchone()[0]
+        if largest and (not table.enabled or table.capacity < largest):
+            raise HTTPException(409, "This change conflicts with an active or upcoming reservation.")
+        changed = db.execute(
+            "UPDATE restaurant_tables SET capacity = ?, location = ?, enabled = ? WHERE table_number = ? AND deleted = 0",
+            (table.capacity, table.location, table.enabled, number),
+        )
+        if not changed.rowcount:
+            raise HTTPException(404, "Table not found.")
+        return table
+
+
+@staff.delete("/tables/{number}")
+def delete_table(number: str):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        last_end = db.execute(
+            "SELECT MAX(end_time) FROM reservations WHERE table_number = ?", (number,)
+        ).fetchone()[0]
+        if last_end and last_end > local_now().isoformat():
+            raise HTTPException(409, "Release or move active bookings and move or cancel upcoming reservations first.")
+        # Preserve the foreign key for completed visits.
+        if last_end:
+            query = "UPDATE restaurant_tables SET deleted = 1, enabled = 0 WHERE table_number = ? AND deleted = 0"
+        else:
+            query = "DELETE FROM restaurant_tables WHERE table_number = ? AND deleted = 0"
+        if not db.execute(query, (number,)).rowcount:
+            raise HTTPException(404, "Table not found.")
+        return {"table_number": number, "deleted": True}
+
+
+class WalkIn(BaseModel):
+    customer_name: NonBlank
+    party_size: PartySize
+
+
+@staff.post("/tables/{number}/seat", status_code=201)
+def seat_walk_in(number: str, guest: WalkIn):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        start = local_now()
+        end = start + VISIT
+        result = db.execute(
+            """INSERT INTO reservations (table_number, customer_name, party_size, start_time, end_time)
+               SELECT table_number, ?, ?, ?, ? FROM restaurant_tables
+               WHERE table_number = ? AND enabled = 1 AND deleted = 0 AND capacity >= ?
+               AND NOT EXISTS (SELECT 1 FROM reservations
+                   WHERE table_number = ? AND start_time < ? AND end_time > ?)""",
+            (guest.customer_name, guest.party_size, start.isoformat(), end.isoformat(),
+             number, guest.party_size, number, end.isoformat(), start.isoformat()),
+        )
+        if not result.rowcount:
+            raise HTTPException(409, "This table cannot seat the party for the next 90 minutes.")
+        return {"booking_id": result.lastrowid}
+
+
+@staff.post("/bookings/{booking_id}/release")
+def release_table(booking_id: int):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = local_now().isoformat()
+        changed = db.execute(
+            """UPDATE reservations SET end_time = ?
+               WHERE booking_id = ? AND start_time <= ? AND end_time > ?""",
+            (now, booking_id, now, now),
+        )
+        if not changed.rowcount:
+            raise HTTPException(409, "Only an active reservation can be released.")
+        return {"booking_id": booking_id, "end_time": now}
+
+
+@staff.post("/handoffs/{ticket_id}/resolve")
+def resolve_ticket(ticket_id: int):
+    with closing(sqlite3.connect(DATABASE)) as db, db:
+        changed = db.execute(
+            "UPDATE handoffs SET status = 'resolved' WHERE ticket_id = ? AND status = 'pending'",
+            (ticket_id,),
+        )
+        if not changed.rowcount:
+            raise HTTPException(404, "Ticket is no longer pending.")
+        return {"status": "resolved"}
+
+
+app.include_router(staff)
