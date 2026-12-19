@@ -25,7 +25,7 @@ async def open_stream(url):
             "Authorization": "Bearer " + os.environ["CARTESIA_API_KEY"].strip(),
             "Cartesia-Version": "2026-08-14",
         },
-        open_timeout=8,
+        open_timeout=3,
         close_timeout=2,
         compression=None,
     )
@@ -51,7 +51,7 @@ class Speaker:
         if self.socket:
             await self.socket.close()
 
-    async def stream(self, words, play):
+    async def stream(self, text, play):
         self.warm_up()
         if self.connecting:
             try:
@@ -73,41 +73,27 @@ class Speaker:
             },
         }
 
-        async def receive():
+        text = re.sub(r"(?:₹|INR)\s*(\d+(?:\.\d+)?)", r"\1 rupees", text)
+        text = text.replace("\u202f", " ").replace("**", "")
+        finished = False
+        try:
+            await socket.send(
+                json.dumps({**config, "transcript": text, "continue": False})
+            )
             while True:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(5):
                     event = json.loads(await socket.recv())
                 if event.get("context_id", context) != context:
-                    continue  # Late audio from an interrupted reply.
+                    continue
                 if event["type"] == "chunk":
                     await play(base64.b64decode(event["data"]))
                 elif event["type"] == "done":
+                    finished = True
                     return
                 elif event["type"] == "error":
                     raise RuntimeError("Cartesia synthesis failed")
-
-        sent = False
-        finished = False
-        try:
-            async with asyncio.TaskGroup() as group:
-                async for text in words:
-                    text = re.sub(r"(?:₹|INR)\s*(\d+(?:\.\d+)?)", r"\1 rupees", text)
-                    text = text.replace("\u202f", " ").replace("**", "")
-                    if not text.strip():
-                        continue
-                    if not sent:
-                        group.create_task(receive())
-                    await socket.send(
-                        json.dumps({**config, "transcript": text, "continue": True})
-                    )
-                    sent = True
-                if sent:
-                    await socket.send(
-                        json.dumps({**config, "transcript": "", "continue": False})
-                    )
-            finished = True
         finally:
-            if sent and not finished:
+            if not finished:
                 with suppress(ConnectionClosed):
                     await socket.send(
                         json.dumps({"context_id": context, "cancel": True})
