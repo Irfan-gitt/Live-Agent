@@ -2,7 +2,7 @@ import json
 from typing import Annotated
 
 import httpx
-from langchain_core.tools import tool
+from langchain_core.tools import InjectedToolArg, tool
 from langgraph.prebuilt import InjectedState
 
 # Use the API's IPv4 listener directly and reuse connections across tool calls.
@@ -22,9 +22,10 @@ def reservation_request(method, path, **kwargs):
 
 
 @tool
-def check_seat_availablity(date: str, time: str, party_size: int, table_number: str | None = None):
-    """Check live availability. Pass the requested table ID separately from the guest count."""
-    slot = {"date": date, "time": time, "party_size": party_size}
+def check_seat_availablity(date: str, time: str, party_size: int, table_number: str | None = None,
+                           table_count: int = 1):
+    """Check live availability together. party_size is guests per table, table_count is tables needed."""
+    slot = {"date": date, "time": time, "party_size": party_size, "table_count": table_count}
     result = reservation_request("POST", "/availability", json={**slot, "table_number": table_number})
     return {**slot, **result}
 
@@ -44,10 +45,15 @@ def last_availability(messages):
 
 @tool
 def book_seat(customer_name: str, date: str, time: str, party_size: int,
-              table_number: str | None = None,
+              table_number: str | None = None, table_count: int = 1,
+              table_numbers: Annotated[list[str] | None, InjectedToolArg] = None,
               messages: Annotated[list | None, InjectedState("messages")] = None):
-    """Reserve the exact table returned by the availability check after guest confirmation."""
-    slot = {"date": date, "time": time, "party_size": party_size}
+    """Propose one reservation request. Set table_count for simultaneous tables and party_size per table."""
+    slot = {"date": date, "time": time, "party_size": party_size, "table_count": table_count}
+    if table_count > 1:
+        if not table_numbers:
+            return {"error": "Check and confirm the tables together first."}
+        slot["table_numbers"] = table_numbers
     if messages is not None:
         checked = last_availability(messages)
         if not checked.get("available") or any(checked.get(k) != v for k, v in slot.items()):
@@ -90,11 +96,13 @@ def modify_booking(booking_id: int, customer_name: str, date: str | None = None,
 
 
 @tool
-def suggest_available_slots(date: str, time: str, party_size: int, table_number: str | None = None):
-    """Find nearby available times, keeping the guest's requested table if specified."""
+def suggest_available_slots(date: str, time: str, party_size: int, table_number: str | None = None,
+                            table_count: int = 1):
+    """Find nearby times with table_count simultaneous tables for party_size guests each."""
     return reservation_request(
         "POST", "/availability/suggestions",
-        json={"date": date, "time": time, "party_size": party_size, "table_number": table_number},
+        json={"date": date, "time": time, "party_size": party_size, "table_number": table_number,
+              "table_count": table_count},
     )
 
 
