@@ -93,6 +93,7 @@ class VisitRequest(BaseModel):
 
 class SeatRequest(VisitRequest):
     table_number: TableNumber | int | None = None
+    table_count: int = Field(default=1, ge=1, le=100)
 
 
 class BookingChanges(BaseModel):
@@ -107,6 +108,7 @@ NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 
 class BookingRequest(SeatRequest):
     customer_name: NonBlank
+    table_numbers: list[TableNumber] | None = None
 
 
 class WaitlistRequest(VisitRequest):
@@ -160,7 +162,10 @@ def find_table(db: sqlite3.Connection, request: VisitRequest, exclude_id=None, n
         end = start + VISIT
     except OverflowError:
         raise HTTPException(422, "The reservation end date is out of range.")
-    table = db.execute(
+    count = getattr(request, "table_count", 1)
+    if number is not None and count > 1:
+        raise HTTPException(422, "Choose one specific table or request multiple tables without an ID.")
+    rows = db.execute(
         """
         SELECT table_number FROM restaurant_tables AS t
         WHERE enabled = 1 AND deleted = 0 AND capacity >= ?
@@ -169,16 +174,17 @@ def find_table(db: sqlite3.Connection, request: VisitRequest, exclude_id=None, n
             AND r.booking_id IS NOT ?
             AND r.start_time < ? AND r.end_time > ?
         )
-        ORDER BY capacity, table_number LIMIT 1
+        ORDER BY capacity, table_number LIMIT ?
         """,
-        (request.party_size, number, number, exclude_id, end.isoformat(), start.isoformat()),
-    ).fetchone()
-    return table, start, end
+        (request.party_size, number, number, exclude_id, end.isoformat(), start.isoformat(), count),
+    ).fetchall()
+    numbers = [row[0] for row in rows] if len(rows) == count else None
+    return numbers, start, end
 
 
 @app.post("/availability", operation_id="check_availability")
 def check_availability(request: SeatRequest):
-    """Check for one table that fits the party for a 90-minute visit."""
+    """Check distinct tables for the same 90-minute visit. Party size is per table."""
     with closing(sqlite3.connect(DATABASE)) as db:
         db.execute("BEGIN")
         number, reason = requested_table(db, request.table_number, request.party_size)
@@ -186,32 +192,49 @@ def check_availability(request: SeatRequest):
             return {"available": False, "table_number": number, "reason": reason}
         table, _, _ = find_table(db, request, number=number)
         if not table:
+            if request.table_count > 1:
+                return {"available": False, "reason": f"We can't seat {request.table_count} tables of {request.party_size} together at {request.time}."}
             return {"available": False, "table_number": number, "reason": "Unavailable at this time."}
+        if request.table_count > 1:
+            return {"available": True, "table_numbers": table}
         return {"available": True, "table_number": table[0]}
 
 
 @app.post("/bookings", status_code=201, operation_id="book_seat")
 def book_seat(request: BookingRequest):
-    """Reserve one available table under the customer's name."""
+    """Recheck and reserve all requested tables in one transaction."""
     with closing(sqlite3.connect(DATABASE)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         number, reason = requested_table(db, request.table_number, request.party_size)
         if reason:
             raise HTTPException(409, reason)
-        table, start, end = find_table(db, request, number=number)
+        if request.table_numbers is not None:
+            table = request.table_numbers
+            if (number is not None or len(table) != request.table_count
+                    or len(set(table)) != request.table_count):
+                raise HTTPException(422, "Expected distinct table IDs matching the requested count.")
+            single = request.model_copy(update={"table_count": 1})
+            for label in table:
+                match, start, end = find_table(db, single, number=label)
+                if not match:
+                    raise HTTPException(409, f"Table {label} is no longer available. No tables were booked.")
+        else:
+            table, start, end = find_table(db, request, number=number)
         if table is None:
+            if request.table_count > 1:
+                raise HTTPException(409, "Not enough tables are available together.")
             raise HTTPException(
                 409, f"Table {number} is unavailable." if number else "No table is available for this party and time.")
-        reservation = db.execute(
-            """
-            INSERT INTO reservations (table_number, customer_name, party_size, start_time, end_time)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (table[0], request.customer_name, request.party_size,
-             start.isoformat(), end.isoformat()),
-        )
-        return {"booking_id": reservation.lastrowid, "table_number": table[0],
-                "start_time": start, "end_time": end}
+        bookings = []
+        for label in table:
+            reservation = db.execute(
+                """INSERT INTO reservations (table_number, customer_name, party_size, start_time, end_time)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (label, request.customer_name, request.party_size, start.isoformat(), end.isoformat()),
+            )
+            bookings.append({"booking_id": reservation.lastrowid, "table_number": label})
+        result = bookings[0] if len(bookings) == 1 else {"bookings": bookings}
+        return {**result, "start_time": start, "end_time": end}
 
 
 def lookup_booking(db, booking_id, customer_name):
