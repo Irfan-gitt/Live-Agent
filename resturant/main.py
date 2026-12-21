@@ -26,7 +26,7 @@ from pydantic import ValidationError
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from resturant.gateway import Gateway
+from resturant.fallback import Gateway
 from resturant.guardrails import (
     AFFIRM,
     DECLINE,
@@ -91,10 +91,11 @@ system_prompt = ChatPromptTemplate.from_messages(
         Booking needs just date, time, party size and name. No phone or email.
         Never invent a time or use a default. If the guest gave a day without a time, ask what time before calling any reservation tool.
         Keep a specific table ID separate from guest count. Never silently substitute.
-        Check availability with the requested ID. If unavailable, explain why and ask before offering another table.
-        When details are complete, call book_seat to propose the booking. The application checks availability and asks for confirmation.
+        For availability-only inquiries use check_seat_availablity with the requested ID. If unavailable, explain why.
+        For booking requests with date, time, party size and name, immediately call book_seat with any requested ID.
+        This tool only prepares the booking and checks availability. It is safe to call before approval.
         Likewise propose modifications, cancellations, waitlist changes and staff requests by calling their tool immediately once details are complete.
-        The application handles confirmation and execution. Never ask twice.
+        Only the application asks for approval and executes actions. Never write a booking confirmation question yourself.
         Only waitlisting and staff callbacks need contact information. Ask for their actual phone or email before proposing. Never invent values.
         Check one date and time at a time. Use suggest_available_slots if full. On uncertainty ask for clarification.
         Last checked booking details (recheck if changed): {details}. Staff follow-up requested: {handoff}.
@@ -102,6 +103,15 @@ system_prompt = ChatPromptTemplate.from_messages(
         ),
         MessagesPlaceholder(variable_name="messages"),
     ]
+)
+
+
+# A free-text offer has no pending action, so a guest's "yes" cannot execute it.
+BOOKING_OFFER = re.compile(
+    r"\b(?:shall I|should I|can I|may I|would you like (?:me )?to|do you want (?:me )?to)"
+    r" (?:go ahead|proceed|confirm|book|reserve|finali[sz]e|make (?:the|this|a) (?:booking|reservation))\b"
+    r"|\b(?:please confirm|(?:can|could|would) you confirm) (?:this |the |your )?(?:booking|reservation)\b",
+    re.IGNORECASE,
 )
 
 
@@ -136,6 +146,22 @@ def agent_node(state: AgentState, config: RunnableConfig):
         handoff=state.get("handoff_required", False),
     )
     proposal = gateway.invoke(prompt)
+    if proposal and not proposal.tool_calls and BOOKING_OFFER.search(proposal.text):
+        # Retry only the model. The resulting tool call still goes through validation.
+        prompt[0] = prompt[0].model_copy(
+            update={
+                "content": prompt[0].text
+                + (
+                    "\nFor a new booking request, return a book_seat tool call now. "
+                    "For other actions use their corresponding tool. "
+                    "If a required detail is missing, ask only for that detail. "
+                    "For an availability inquiry, report availability without offering to proceed."
+                )
+            }
+        )
+        proposal = gateway.invoke(prompt)
+        if proposal and not proposal.tool_calls and BOOKING_OFFER.search(proposal.text):
+            proposal = None
     return {"proposal": proposal, "steps": state["steps"] + 1}
 
 
