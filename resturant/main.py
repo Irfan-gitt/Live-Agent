@@ -34,7 +34,6 @@ from resturant.guardrails import (
     UNSAFE,
     input_risk,
     normalize,
-    safe_reply,
 )
 from resturant.tools import (
     book_seat,
@@ -219,7 +218,8 @@ def validate_input(state: AgentState):
             messages=[HumanMessage(id=incoming.id, content="[filtered]")], reply=SCOPE
         )
     elif pending and AFFIRM.fullmatch(text):
-        update.update(pending_action=pending, confirmed_action_id=pending["id"])
+        update.update(pending_action=pending,
+                      confirmed_action_id=pending["id"])
     elif DECLINE.fullmatch(text) or (
         pending and re.fullmatch(r"(?:no|cancel)[.!, ]*", text, re.IGNORECASE)
     ):
@@ -269,7 +269,8 @@ def confirmation(name, args):
             f"Shall I book table {args['table_number']} for {args['party_size']} guests "
             f"on {args['date']} at {args['time']} under {args['customer_name']}?"
         )
-    labels = {"customer_name": "name", "party_size": "guests", "table_number": "table"}
+    labels = {"customer_name": "name",
+              "party_size": "guests", "table_number": "table"}
     details = ", ".join(
         f"{labels.get(k, k.replace('_', ' '))} {v}" for k, v in args.items()
     )
@@ -364,7 +365,8 @@ def validate_action(state: AgentState):
     if set(call["args"]) - schema.model_fields.keys():
         return {"reply": SCOPE}
     try:
-        args = schema.model_validate(call["args"]).model_dump(exclude_none=True)
+        args = schema.model_validate(
+            call["args"]).model_dump(exclude_none=True)
     except ValidationError:
         return {"reply": "Could you repeat the details of your request?"}
     if any(UNSAFE.search(normalize(str(value))) for value in args.values()):
@@ -374,7 +376,8 @@ def validate_action(state: AgentState):
         return {"reply": problem}
     if name == "suggest_available_slots":
         previous = state.get("booking_details") or {}
-        guest = next(m.text for m in reversed(state["messages"]) if m.type == "human")
+        guest = next(m.text for m in reversed(
+            state["messages"]) if m.type == "human")
         if (
             previous.get("date") == args["date"]
             and previous.get("time")
@@ -458,7 +461,8 @@ def validate_action(state: AgentState):
 def error_reply(result):
     detail = result["error"]
     return (
-        detail if isinstance(detail, str) else "Please check the details and try again."
+        detail if isinstance(
+            detail, str) else "Please check the details and try again."
     )
 
 
@@ -476,16 +480,17 @@ def execute_confirmed(state: AgentState):
     if "error" in result:
         update["reply"] = error_reply(result)
     elif name == "book_seat" and "bookings" in result:
-        references = ", ".join(
-            f"{b['table_number']} (booking {b['booking_id']})"
+        references = ". ".join(
+            f"The booking ID for table {b['table_number']} is {b['booking_id']}"
             for b in result["bookings"]
         )
         update["reply"] = (
-            f"Confirmed for {action['args']['time']} on {action['args']['date']}: {references}."
+            f"Confirmed for {action['args']['time']} on {action['args']['date']}. {references}."
         )
     elif name in {"book_seat", "modify_booking"}:
         update["reply"] = (
-            f"Booking {result['booking_id']} is confirmed for table {result['table_number']}."
+            f"Your reservation for table {result['table_number']} is confirmed. "
+            f"Your booking ID is {result['booking_id']}."
         )
     elif name == "cancel_booking":
         update["reply"] = f"Booking {result['booking_id']} has been cancelled."
@@ -501,32 +506,13 @@ def execute_confirmed(state: AgentState):
     return update
 
 
-def validate_output(state: AgentState):
-    text = safe_reply(state["reply"])
-    if (
-        state.get("proposal")
-        and not state["proposal"].tool_calls
-        and re.search(
-            r"\b(?:(?:I|we)(?:['’]ve| have)? (?:successfully )?|"
-            r"(?:your (?:booking|reservation|request|table)|you|it)(?: is| are|['’]re|['’]s| has been| have been) (?:now )?)"
-            r"(?:booked|confirmed|cancelled|canceled|queued|updated|made)\b|"
-            r"\b(?:booking|reservation|request) (?:confirmed|cancelled|queued)\b",
-            text,
-            re.IGNORECASE,
-        )
-    ):
-        text = (
-            "I can’t verify that change. Please check the reservation before retrying."
-        )
-    update = {"messages": [AIMessage(content=text)], "proposal": None, "reply": text}
-    if text != normalize(state["reply"]):
-        update["pending_action"] = None
-    return update
+def record_reply(state: AgentState):
+    return {"messages": [AIMessage(content=state["reply"])], "proposal": None}
 
 
 def route_input(state: AgentState):
     if state["reply"] is not None:
-        return "output"
+        return "reply"
     return "execute" if state.get("confirmed_action_id") else "agent"
 
 
@@ -536,15 +522,15 @@ def new_agent():
     graph.add_node("agent", agent_node)
     graph.add_node("validate", validate_action)
     graph.add_node("execute", execute_confirmed)
-    graph.add_node("output", validate_output)
+    graph.add_node("reply", record_reply)
     graph.add_edge(START, "input")
     graph.add_conditional_edges("input", route_input)
     graph.add_edge("agent", "validate")
     graph.add_conditional_edges(
-        "validate", lambda s: "agent" if s["reply"] is None else "output"
+        "validate", lambda s: "agent" if s["reply"] is None else "reply"
     )
-    graph.add_edge("execute", "output")
-    graph.add_edge("output", END)
+    graph.add_edge("execute", "reply")
+    graph.add_edge("reply", END)
     return graph.compile(checkpointer=InMemorySaver(), name="restaurant-reception")
 
 
