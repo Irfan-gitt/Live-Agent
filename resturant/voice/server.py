@@ -116,7 +116,7 @@ class VoiceCall(FrameProcessor):
             self.send("retry", "Please repeat that.")
 
     async def respond(self, text):
-        # Only release validated replies. A speech retry must never run the graph again.
+        # A speech retry must never run the graph again.
         try:
             result = await self.agent.ainvoke(
                 {"messages": [("user", text)]}, config=self.config
