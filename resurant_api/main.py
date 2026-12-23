@@ -1,7 +1,5 @@
 import asyncio
 import csv
-import os
-import secrets
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date as Date
@@ -12,12 +10,25 @@ from typing import Annotated
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints
 
 if __package__:
+    from .booking_access import (
+        bind_booking,
+        booking_access,
+        check_owner,
+        init_access,
+        require_staff,
+    )
     from .rag import MENU, search_menu
 else:
+    from booking_access import (
+        bind_booking,
+        booking_access,
+        check_owner,
+        init_access,
+        require_staff,
+    )
     from rag import MENU, search_menu
 
 
@@ -69,6 +80,7 @@ async def lifespan(app: FastAPI):
             customer_name TEXT NOT NULL, party_size INTEGER NOT NULL,
             start_time TEXT NOT NULL, end_time TEXT NOT NULL
         )""")
+        init_access(db)
     yield
 
 
@@ -104,6 +116,9 @@ class BookingChanges(BaseModel):
 
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+BookingSession = Annotated[str | None, Depends(booking_access)]
 
 
 class BookingRequest(SeatRequest):
@@ -201,7 +216,7 @@ def check_availability(request: SeatRequest):
 
 
 @app.post("/bookings", status_code=201, operation_id="book_seat")
-def book_seat(request: BookingRequest):
+def book_seat(request: BookingRequest, session: BookingSession):
     """Recheck and reserve all requested tables in one transaction."""
     with closing(sqlite3.connect(DATABASE)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -232,12 +247,14 @@ def book_seat(request: BookingRequest):
                    VALUES (?, ?, ?, ?, ?)""",
                 (label, request.customer_name, request.party_size, start.isoformat(), end.isoformat()),
             )
+            bind_booking(db, reservation.lastrowid, session)
             bookings.append({"booking_id": reservation.lastrowid, "table_number": label})
         result = bookings[0] if len(bookings) == 1 else {"bookings": bookings}
         return {**result, "start_time": start, "end_time": end}
 
 
-def lookup_booking(db, booking_id, customer_name):
+def lookup_booking(db, booking_id, customer_name, session):
+    check_owner(db, booking_id, session)
     db.row_factory = sqlite3.Row
     row = db.execute(
         "SELECT * FROM reservations WHERE booking_id = ?", (booking_id,)
@@ -248,33 +265,33 @@ def lookup_booking(db, booking_id, customer_name):
 
 
 @app.get("/bookings/{booking_id}", operation_id="get_booking")
-def get_booking(booking_id: int, customer_name: str):
+def get_booking(booking_id: int, customer_name: str, session: BookingSession):
     with closing(sqlite3.connect(DATABASE)) as db:
-        return lookup_booking(db, booking_id, customer_name)
+        return lookup_booking(db, booking_id, customer_name, session)
 
 
-def upcoming_booking(db, booking_id, customer_name):
+def upcoming_booking(db, booking_id, customer_name, session):
     db.execute("BEGIN IMMEDIATE")
-    booking = lookup_booking(db, booking_id, customer_name)
+    booking = lookup_booking(db, booking_id, customer_name, session)
     if datetime.fromisoformat(booking["start_time"]) <= local_now():
         raise HTTPException(409, "Only upcoming bookings can be changed or cancelled.")
     return booking
 
 
 @app.delete("/bookings/{booking_id}", operation_id="cancel_booking")
-def cancel_booking(booking_id: int, customer_name: str):
+def cancel_booking(booking_id: int, customer_name: str, session: BookingSession):
     with closing(sqlite3.connect(DATABASE)) as db, db:
-        upcoming_booking(db, booking_id, customer_name)
+        upcoming_booking(db, booking_id, customer_name, session)
         db.execute("DELETE FROM reservations WHERE booking_id = ?", (booking_id,))
         return {"booking_id": booking_id, "cancelled": True}
 
 
 @app.patch("/bookings/{booking_id}", operation_id="modify_booking")
-def modify_booking(booking_id: int, customer_name: str, changes: BookingChanges):
+def modify_booking(booking_id: int, customer_name: str, changes: BookingChanges, session: BookingSession):
     if not changes.model_dump(exclude_none=True):
         raise HTTPException(422, "Provide a new date, time or party size.")
     with closing(sqlite3.connect(DATABASE)) as db, db:
-        booking = upcoming_booking(db, booking_id, customer_name)
+        booking = upcoming_booking(db, booking_id, customer_name, session)
         original = datetime.fromisoformat(booking["start_time"])
         request = SeatRequest(
             date=changes.date or original.date(),
@@ -292,7 +309,7 @@ def modify_booking(booking_id: int, customer_name: str, changes: BookingChanges)
                start_time = ?, end_time = ? WHERE booking_id = ?""",
             (table[0], request.party_size, start.isoformat(), end.isoformat(), booking_id),
         )
-        return lookup_booking(db, booking_id, customer_name)
+        return lookup_booking(db, booking_id, customer_name, session)
 
 
 @app.post("/availability/suggestions", operation_id="suggest_available_slots")
@@ -395,12 +412,6 @@ def human_handoff(request: HandoffRequest):
 @app.get("/admin", include_in_schema=False)
 def admin_panel():
     return FileResponse(Path(__file__).with_name("admin.html"))
-
-
-def require_staff(auth: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]):
-    password = os.getenv("ADMIN_PASSWORD", "")
-    if not password or not secrets.compare_digest(auth.credentials.encode(), password.encode()):
-        raise HTTPException(401, "Check your staff password.")
 
 
 staff = APIRouter(prefix="/admin", dependencies=[Depends(require_staff)], tags=["Staff"])
