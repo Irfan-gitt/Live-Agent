@@ -81,7 +81,7 @@ function button(parent, label, click, style='') {
 }
 async function api(path, method='GET', body) {
   const headers = {'Content-Type':'application/json'}
-  if (path.startsWith('/admin/')) headers.Authorization = 'Bearer ' + password
+  if (path.startsWith('/admin/') || path.startsWith('/bookings')) headers.Authorization = 'Bearer ' + password
   const res = await fetch(path,{method,headers,body:JSON.stringify(body),cache:'no-store'})
   const result = await res.json()
   if (!res.ok) throw Error(Array.isArray(result.detail) ? result.detail[0].msg : result.detail)
