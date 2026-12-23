@@ -538,6 +538,9 @@ app = new_agent()
 
 
 if __name__ == "__main__":
+    from resurant_api.booking_access import current_session, new_session
+
+    current_session.set(new_session())
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     config = {"configurable": {"thread_id": "1"}}
