@@ -8,7 +8,13 @@ from langgraph.prebuilt import InjectedState
 from resurant_api.booking_access import booking_headers
 
 # Use the API's IPv4 listener directly and reuse connections across tool calls.
-restaurant_api = httpx.Client(base_url="http://127.0.0.1:8000", timeout=10, trust_env=False)
+import os
+
+restaurant_api = httpx.Client(
+    base_url=f"http://127.0.0.1:{os.getenv('PORT', '8000')}",
+    timeout=10,
+    trust_env=False
+)
 
 
 def reservation_request(method, path, **kwargs):
@@ -29,8 +35,10 @@ def reservation_request(method, path, **kwargs):
 def check_seat_availablity(date: str, time: str, party_size: int, table_number: str | None = None,
                            table_count: int = 1):
     """Check live availability together. party_size is guests per table, table_count is tables needed."""
-    slot = {"date": date, "time": time, "party_size": party_size, "table_count": table_count}
-    result = reservation_request("POST", "/availability", json={**slot, "table_number": table_number})
+    slot = {"date": date, "time": time,
+            "party_size": party_size, "table_count": table_count}
+    result = reservation_request(
+        "POST", "/availability", json={**slot, "table_number": table_number})
     return {**slot, **result}
 
 
@@ -50,10 +58,12 @@ def last_availability(messages):
 @tool
 def book_seat(customer_name: str, date: str, time: str, party_size: int,
               table_number: str | None = None, table_count: int = 1,
-              table_numbers: Annotated[list[str] | None, InjectedToolArg] = None,
+              table_numbers: Annotated[list[str]
+                                       | None, InjectedToolArg] = None,
               messages: Annotated[list | None, InjectedState("messages")] = None):
     """Propose one reservation request. Set table_count for simultaneous tables and party_size per table."""
-    slot = {"date": date, "time": time, "party_size": party_size, "table_count": table_count}
+    slot = {"date": date, "time": time,
+            "party_size": party_size, "table_count": table_count}
     if table_count > 1:
         if not table_numbers:
             return {"error": "Check and confirm the tables together first."}
@@ -66,13 +76,15 @@ def book_seat(customer_name: str, date: str, time: str, party_size: int,
         if not checked_number:
             return {"error": "Availability returned no table ID. Check again before booking."}
         if table_number and table_number.upper() != checked_number and (
-            not table_number.isdecimal() or f"T{int(table_number):02d}" != checked_number
+            not table_number.isdecimal(
+            ) or f"T{int(table_number):02d}" != checked_number
         ):
             return {"error": "Check the requested table first and confirm the result with the guest."}
         table_number = checked_number
     return reservation_request(
         "POST", "/bookings",
-        json={**slot, "customer_name": customer_name, "table_number": table_number},
+        json={**slot, "customer_name": customer_name,
+              "table_number": table_number},
     )
 
 
@@ -92,7 +104,8 @@ def cancel_booking(booking_id: int, customer_name: str):
 def modify_booking(booking_id: int, customer_name: str, date: str | None = None,
                    time: str | None = None, party_size: int | None = None, table_number: str | None = None):
     """Change the date, time, party size or requested table for an upcoming booking."""
-    changes = {"date": date, "time": time, "party_size": party_size, "table_number": table_number}
+    changes = {"date": date, "time": time,
+               "party_size": party_size, "table_number": table_number}
     return reservation_request(
         "PATCH", f"/bookings/{booking_id}", params={"customer_name": customer_name},
         json={key: value for key, value in changes.items() if value is not None},
@@ -139,7 +152,8 @@ def human_handoff(customer_name: str, contact: str, reason: str):
     """Queue a staff follow-up for allergies, complaints or complex requests using a phone or email."""
     return reservation_request(
         "POST", "/handoffs",
-        json={"customer_name": customer_name, "contact": contact, "reason": reason},
+        json={"customer_name": customer_name,
+              "contact": contact, "reason": reason},
     )
 
 
