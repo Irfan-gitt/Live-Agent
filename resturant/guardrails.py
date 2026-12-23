@@ -1,5 +1,4 @@
 import csv
-import os
 import re
 import unicodedata
 from functools import lru_cache
@@ -93,25 +92,3 @@ def input_risk(text, followup):
     ):
         return "normal"
     return "off_topic"
-
-
-def safe_reply(text):
-    text = normalize(text)
-    if any(
-        value in text
-        for key, value in os.environ.items()
-        if len(value) >= 8
-        and any(marker in key for marker in ("API_KEY", "PASSWORD", "TOKEN", "SECRET"))
-    ):
-        return SCOPE
-    if not text or len(text) > 1200 or UNSAFE.search(text) or OFF_TOPIC.search(text):
-        return SCOPE
-    if re.search(
-        r"\b(?:allergen.free|guaranteed safe|safe (?:for you|to eat)|no risk of)\b",
-        text,
-        re.IGNORECASE,
-    ):
-        return (
-            "Please verify allergens with our staff. Would you like a staff follow-up?"
-        )
-    return text
