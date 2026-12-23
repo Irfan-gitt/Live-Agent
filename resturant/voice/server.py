@@ -10,7 +10,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pipecat.frames.frames import (
     InputAudioRawFrame,
@@ -37,6 +37,7 @@ if project_root not in sys.path:
 
 from resturant.fallback import SpeechFallback
 from resturant.main import new_agent
+from resurant_api.booking_access import browser_session, current_session
 from resurant_api.main import app
 from resurant_api.rag import search_menu
 
@@ -64,8 +65,9 @@ router = APIRouter(lifespan=lifespan)
 
 
 class VoiceCall(FrameProcessor):
-    def __init__(self, peer):
+    def __init__(self, peer, session):
         super().__init__()
+        self.session = session
         self.peer = peer
         self.agent = new_agent()
         self.config = {"configurable": {"thread_id": peer.pc_id, "voice": True}}
@@ -117,6 +119,7 @@ class VoiceCall(FrameProcessor):
 
     async def respond(self, text):
         # A speech retry must never run the graph again.
+        token = current_session.set(self.session)
         try:
             result = await self.agent.ainvoke(
                 {"messages": [("user", text)]}, config=self.config
@@ -127,6 +130,8 @@ class VoiceCall(FrameProcessor):
                 "retry", "Reply unavailable. Check any reservation before retrying."
             )
             return
+        finally:
+            current_session.reset(token)
         reply = result["messages"][-1].text
         self.send("token", reply)
         await self.speech.speak(reply, self.play)
@@ -146,11 +151,11 @@ class VoiceCall(FrameProcessor):
         await super().cleanup()
 
 
-async def run_call(peer):
+async def run_call(peer, session):
     transport = SmallWebRTCTransport(
         peer, TransportParams(audio_in_enabled=True, audio_out_enabled=True)
     )
-    call = VoiceCall(peer)
+    call = VoiceCall(peer, session)
     pipeline = Pipeline([transport.input(), call, transport.output()])
     worker = PipelineWorker(
         pipeline,
@@ -174,12 +179,12 @@ async def phone():
 
 
 @router.post("/api/offer", include_in_schema=False)
-async def offer(request: SmallWebRTCRequest):
+async def offer(request: SmallWebRTCRequest, session: str = Depends(browser_session)):
     if request.type != "offer" or request.pc_id:
         raise HTTPException(400, "Expected a new WebRTC offer.")
 
     async def start(peer):
-        task = asyncio.create_task(run_call(peer))
+        task = asyncio.create_task(run_call(peer, session))
         calls.add(task)
         task.add_done_callback(calls.discard)
 
