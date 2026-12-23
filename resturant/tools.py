@@ -5,11 +5,15 @@ import httpx
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.prebuilt import InjectedState
 
+from resurant_api.booking_access import booking_headers
+
 # Use the API's IPv4 listener directly and reuse connections across tool calls.
 restaurant_api = httpx.Client(base_url="http://127.0.0.1:8000", timeout=10, trust_env=False)
 
 
 def reservation_request(method, path, **kwargs):
+    if path.startswith("/bookings"):
+        kwargs["headers"] = booking_headers()
     try:
         response = restaurant_api.request(method, path, **kwargs)
     except httpx.RequestError:
