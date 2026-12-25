@@ -195,7 +195,7 @@ class SpeechFallback:
                     result.raise_for_status()
                     return result
             except httpx.HTTPError as exc:
-                log.warning("Using local %s after %s", route, type(exc).__name__)
+                log.warning("Groq %s unavailable (%s)", route, type(exc).__name__)
                 self.failed.add(route)
         return None
 
@@ -215,7 +215,9 @@ class SpeechFallback:
                 if isinstance(text, str) and text.strip():
                     return text.strip()
             except ValueError:
-                log.warning("Invalid transcription response. Using local recognition.")
+                log.warning("Invalid transcription response.")
+        if os.getenv("RENDER"):
+            raise RuntimeError("Cloud recognition unavailable")
         return await asyncio.to_thread(local_transcript, audio)
 
     async def synthesize(self, text):
@@ -237,6 +239,8 @@ class SpeechFallback:
                         ), audio.getframerate()
             except (wave.Error, EOFError):
                 pass
+        if os.getenv("RENDER"):
+            raise RuntimeError("Cloud synthesis unavailable")
         return await asyncio.to_thread(local_speech, text)
 
     def warm_up(self):
