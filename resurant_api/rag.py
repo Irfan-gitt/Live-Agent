@@ -1,6 +1,8 @@
 import csv
+import os
 import re
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
 
@@ -26,10 +28,13 @@ def models():
 
 
 @lru_cache(maxsize=1)
-def build_index(documents):
+def build_index(documents, hybrid):
+    bm25 = BM25Okapi([tokens(doc) for doc in documents])
+    if not hybrid:
+        return bm25, None
     encoder, _ = models()
     vectors = encoder.encode(list(documents), normalize_embeddings=True)
-    return BM25Okapi([tokens(doc) for doc in documents]), vectors
+    return bm25, vectors
 
 
 def search_menu(query: str, limit: int = 5) -> list[dict]:
@@ -48,14 +53,21 @@ def search_menu(query: str, limit: int = 5) -> list[dict]:
         f"{row['diet']}. {row['spoken_aliases'].replace('|', ', ')}"
         for row in rows
     )
+    hybrid = not os.getenv("RENDER") and find_spec("sentence_transformers") is not None
     with index_lock:
-        bm25, vectors = build_index(documents)
-        encoder, reranker = models()
+        bm25, vectors = build_index(documents, hybrid)
 
     count = max(20, limit)
     terms = set(words) - {"a", "an", "the", "to", "for", "is", "my", "i", "with"}
     scores = bm25.get_scores(terms)
     lexical = [i for i in scores.argsort()[::-1] if scores[i] > 0][:count]
+    if vectors is None:
+        def exact(i):
+            row = rows[i]
+            return any(tokens(name) == words for name in [row["name"], *row["spoken_aliases"].split("|")])
+        matches = [i for i in range(len(rows)) if exact(i)]
+        return [rows[i] for i in dict.fromkeys(matches + lexical)][:limit]
+    encoder, reranker = models()
     similarity = vectors @ encoder.encode(query, normalize_embeddings=True)
     nearest = similarity.argsort()[::-1][:count]
     candidates = list(dict.fromkeys([*nearest, *lexical]))
