@@ -34,6 +34,9 @@
   <div id="log" role="log"></div>
   <audio id="speaker" autoplay playsinline></audio>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/@daily-co/daily-js@0.96.0/dist/daily.js"
+  integrity="sha384-0dRCnnIMUH2RmHCY6heTr8jiD8kZK7huHBy7cws1H+l658DnDcYflisgNPSyXWXa"
+  crossorigin="anonymous"></script>
 <script>
 const select = id => document.getElementById(id)
 const call = select('call'), mute = select('mute'), speaker = select('speaker')
@@ -52,8 +55,7 @@ function message(who) {
   return row.appendChild(document.createTextNode(''))
 }
 
-function receive(s, event) {
-  const {type, text} = JSON.parse(event.data)
+function receive(s, {type, text}) {
   if (type === 'listening') {
     s.answer = null
     statusLine.textContent = 'Listening…'
@@ -72,87 +74,86 @@ function receive(s, event) {
   log.scrollTop = log.scrollHeight
 }
 
-function end(s, reason = 'Call ended') {
-  if (s !== session) return
+async function end(s, reason = 'Call ended') {
+  if (session !== s) return
   session = null
-  clearInterval(s.clock)
   clearTimeout(s.timeout)
+  clearInterval(s.clock)
   s.abort.abort()
-  s.mic?.getTracks().forEach(track => track.stop())
-  s.pc.close()
-  speaker.srcObject = null
   mute.hidden = true
+  call.disabled = true
   call.className = ''
   call.textContent = 'Start call'
   statusLine.textContent = reason
+  speaker.srcObject = null
+  speaker.controls = false
+  try {
+    await s.daily?.leave()
+  } catch {} finally {
+    await s.daily?.destroy().catch(() => {})
+    call.disabled = false
+  }
+}
+
+function attach(s, participant, track) {
+  if (session !== s || participant?.session_id !== s.bot || track?.kind !== 'audio') return
+  speaker.srcObject = new MediaStream([track])
+  speaker.play().catch(() => { if (session === s) speaker.controls = true })
 }
 
 async function start() {
-  if (!navigator.mediaDevices) {
-    statusLine.textContent = 'Open this page on localhost or HTTPS to use the microphone.'
+  if (!navigator.mediaDevices || !window.Daily) {
+    statusLine.textContent = 'Use HTTPS or localhost and allow the Daily SDK to load.'
     return
   }
-  const pc = new RTCPeerConnection()
-  const s = session = {pc, abort: new AbortController()}
+  const s = session = {abort: new AbortController()}
   log.replaceChildren()
   timer.textContent = '00:00'
   call.textContent = 'End call'
   call.className = 'active'
-  statusLine.textContent = 'Allow microphone access to connect…'
+  statusLine.textContent = 'Allow microphone access to connect...'
   try {
-    const mic = await navigator.mediaDevices.getUserMedia({
-      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}
+    const daily = s.daily = Daily.createCallObject({videoSource: false, startVideoOff: true})
+    daily.on('track-started', e => attach(s, e.participant, e.track))
+    daily.on('app-message', e => {
+      if (session === s && e.fromId === s.bot && e.data) receive(s, e.data)
     })
-    if (session !== s) return mic.getTracks().forEach(track => track.stop())
-    s.mic = mic
-    statusLine.textContent = 'Connecting…'
-    s.timeout = setTimeout(() => end(s, 'Connection timed out. Please try again.'), 20000)
-    pc.addTrack(mic.getAudioTracks()[0], mic)
-    pc.ontrack = e => {
-      if (session !== s) return
-      speaker.srcObject = new MediaStream([e.track])
-      speaker.play().catch(() => { speaker.controls = true })
-    }
-    pc.onconnectionstatechange = () => {
-      if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) end(s)
-    }
-    const channel = pc.createDataChannel('voice')
-    channel.onmessage = e => { if (session === s) receive(s, e) }
-    channel.onclose = () => end(s)
-    channel.onopen = () => {
-      if (session !== s) return
-      clearTimeout(s.timeout)
-      mute.hidden = false
-      mute.textContent = 'Mute'
-      statusLine.textContent = 'Connected · Speak anytime'
-      const started = Date.now()
-      s.clock = setInterval(() => {
-        if (channel.readyState === 'open') channel.send('ping')
-        timer.textContent = new Date(Date.now() - started).toISOString().slice(14,19)
-      }, 1000)
-    }
-    await pc.setLocalDescription(await pc.createOffer())
-    if (pc.iceGatheringState !== 'complete') {
-      await new Promise(resolve => {
-        pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve() }
-        s.abort.signal.onabort = resolve
-      })
-    }
-    const response = await fetch('/api/offer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(pc.localDescription), signal: s.abort.signal
+    daily.on('participant-left', () => end(s, 'Reception disconnected. Please call again.'))
+    daily.on('left-meeting', () => end(s))
+    daily.on('error', () => end(s, 'Daily could not connect. Check your network and microphone.'))
+    daily.on('camera-error', () => end(s, 'Allow microphone access and try again.'))
+    await daily.startCamera({videoSource: false, startAudioOff: false})
+    if (session !== s) return
+    statusLine.textContent = 'Connecting to reception...'
+    s.timeout = setTimeout(() => end(s, 'Connection timed out. Please try again.'), 60000)
+    const response = await fetch('/api/call', {
+      method: 'POST', headers: {'X-Voice-Call': '1'}, signal: s.abort.signal
     })
-    if (!response.ok) throw Error('Connection failed')
-    await pc.setRemoteDescription(await response.json())
+    const result = await response.json()
+    if (!response.ok) return end(s, result.detail || 'Unable to start call.')
+    s.bot = result.botId
+    await daily.join({url: result.url, token: result.token, startVideoOff: true})
+    if (session !== s) return
+    const bot = daily.participants()[s.bot]
+    if (bot) attach(s, bot, bot.tracks.audio.persistentTrack)
+    clearTimeout(s.timeout)
+    mute.hidden = false
+    mute.textContent = 'Mute'
+    statusLine.textContent = 'Connected - Speak anytime'
+    const started = Date.now()
+    s.clock = setInterval(() => {
+      timer.textContent = new Date(Date.now() - started).toISOString().slice(14,19)
+    }, 1000)
   } catch (error) {
-    end(s, error.name === 'NotAllowedError' ? 'Allow microphone access and try again.' : 'Check the microphone and voice server, then retry.')
+    end(s, error.name === 'NotAllowedError' ? 'Allow microphone access and try again.' : 'Call failed. Check your connection and try again.')
   }
 }
 call.onclick = () => session ? end(session) : start()
 mute.onclick = () => {
-  const track = session.mic.getAudioTracks()[0]
-  track.enabled = !track.enabled
-  mute.textContent = track.enabled ? 'Mute' : 'Unmute'
+  if (!session) return
+  const enabled = !session.daily.localAudio()
+  session.daily.setLocalAudio(enabled)
+  mute.textContent = enabled ? 'Mute' : 'Unmute'
 }
 window.onpagehide = () => { if (session) end(session) }
 </script>
