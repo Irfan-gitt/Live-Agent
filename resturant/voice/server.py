@@ -1,19 +1,19 @@
-"""Run the combined app on 8000, or use --port 8001 when the API already runs on 8000.
-
-From the project root, watch the agent, its tools and the API with:
-python -m uvicorn resturant.voice.server:app --reload --reload-dir resturant --reload-dir resurant_api
-"""
+"""Run with uvicorn resturant.voice.server:app from the project root."""
 
 import asyncio
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pipecat.frames.frames import (
     InputAudioRawFrame,
+    OutputTransportMessageUrgentFrame,
     TTSAudioRawFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -21,67 +21,60 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameProcessor
-from pipecat.transports.base_transport import TransportParams
-from pipecat.transports.smallwebrtc.request_handler import (
-    SmallWebRTCRequest,
-    SmallWebRTCRequestHandler,
-)
-from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.transports.daily.transport import DailyParams, DailyTransport
 from pipecat.workers.runner import WorkerRunner
 
-# Uvicorn can import this as server:app from inside resturant/voice.
 project_root = str(Path(__file__).resolve().parents[2])
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-
 from resturant.fallback import SpeechFallback
 from resturant.main import new_agent
+from resturant.voice.rooms import CALL_SECONDS, private_room
 from resurant_api.booking_access import browser_session, current_session
 from resurant_api.main import app
-from resurant_api.rag import search_menu
 
 log = logging.getLogger(__name__)
-peers = SmallWebRTCRequestHandler(ice_servers=[])
 calls = set()
 
 
 @asynccontextmanager
 async def lifespan(application):
-    # Accept calls while the menu index warms. RAG serializes concurrent index builds.
-    warmup = asyncio.create_task(asyncio.to_thread(search_menu, "menu", 1))
     try:
         yield
     finally:
-        warmup.cancel()
-        await asyncio.gather(warmup, return_exceptions=True)
-        await peers.close()
-        for call in calls:
-            call.cancel()
-        await asyncio.gather(*calls, return_exceptions=True)
+        pending = list(calls)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 router = APIRouter(lifespan=lifespan)
 
 
 class VoiceCall(FrameProcessor):
-    def __init__(self, peer, session):
+    def __init__(self, session):
         super().__init__()
         self.session = session
-        self.peer = peer
+        self.receiving = False
+        self.messages = asyncio.Queue()
         self.agent = new_agent()
-        self.config = {"configurable": {"thread_id": peer.pc_id, "voice": True}}
+        self.config = {"configurable": {"thread_id": uuid4().hex, "voice": True}}
         self.reply = None
         self.speech = SpeechFallback(self.send)
 
     def send(self, event, text=""):
-        self.peer.send_app_message({"type": event, "text": text})
+        self.messages.put_nowait({"type": event, "text": text})
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
         if not isinstance(frame, InputAudioRawFrame):
             await self.push_frame(frame, direction)
             return
+        if not self.receiving:
+            self.receiving = True
+            self.send("ready")
+            log.info("Voice pipeline received its first microphone frame")
         await self.speech.receive(frame.audio, self.on_event)
 
     async def on_event(self, kind, text="", audio=None):
@@ -151,44 +144,138 @@ class VoiceCall(FrameProcessor):
         await super().cleanup()
 
 
-async def run_call(peer, session):
-    transport = SmallWebRTCTransport(
-        peer, TransportParams(audio_in_enabled=True, audio_out_enabled=True)
+async def run_call(url, bot_token, guest_token, session, credentials):
+    transport = DailyTransport(
+        url,
+        bot_token,
+        "Reception",
+        DailyParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            audio_in_user_tracks=True,
+            video_in_enabled=False,
+            video_out_enabled=False,
+        ),
     )
-    call = VoiceCall(peer, session)
-    pipeline = Pipeline([transport.input(), call, transport.output()])
+    call = VoiceCall(session)
+    output = transport.output()
     worker = PipelineWorker(
-        pipeline,
+        Pipeline([transport.input(), call, output]),
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
         enable_rtvi=False,
         enable_turn_tracking=False,
     )
-
-    @transport.event_handler("on_client_disconnected")
-    async def disconnected(transport, client):
-        await worker.cancel()
-
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
-    await runner.run()
+    guest_present = asyncio.Event()
+
+    @transport.event_handler("on_joined")
+    async def joined(transport, data):
+        if not credentials.done():
+            credentials.set_result(
+                {
+                    "url": url,
+                    "token": guest_token,
+                    "botId": data["participants"]["local"]["id"],
+                }
+            )
+
+    @transport.event_handler("on_participant_joined")
+    async def connected(transport, participant):
+        guest_present.set()
+
+    @transport.event_handler("on_participant_left")
+    async def disconnected(transport, participant, reason):
+        await worker.cancel()
+
+    @transport.event_handler("on_error")
+    async def failed(transport, error):
+        if "account-missing-payment-method" in str(error):
+            log.error(
+                "Daily refused the bot connection. Check the Daily account payment method."
+            )
+        if not credentials.done():
+            credentials.set_exception(
+                HTTPException(
+                    502, "Reception could not join Daily. Please contact staff."
+                )
+            )
+        await worker.cancel()
+
+    async def forward():
+        while True:
+            event = await call.messages.get()
+            await output.send_message(OutputTransportMessageUrgentFrame(message=event))
+
+    sender = asyncio.create_task(forward())
+    running = asyncio.create_task(runner.run())
+    arrival = asyncio.create_task(guest_present.wait())
+    try:
+        await asyncio.wait(
+            [arrival, running], timeout=60, return_when=asyncio.FIRST_COMPLETED
+        )
+        if guest_present.is_set() or running.done():
+            await asyncio.shield(running)
+    finally:
+        sender.cancel()
+        arrival.cancel()
+        if not running.done():
+            await runner.cancel()
+        await asyncio.gather(sender, arrival, running, return_exceptions=True)
+
+
+async def host_call(session, credentials):
+    try:
+        async with private_room() as (url, bot, guest):
+            async with asyncio.timeout(CALL_SECONDS):
+                await run_call(url, bot, guest, session, credentials)
+    except httpx.HTTPStatusError as error:
+        log.warning("Daily API returned HTTP %s", error.response.status_code)
+    except (httpx.HTTPError, KeyError, ValueError, RuntimeError, TimeoutError) as error:
+        log.error("Daily call failed (%s)", type(error).__name__)
+    finally:
+        if not credentials.done():
+            credentials.set_exception(
+                HTTPException(
+                    502, "Could not start the Daily call. Check server configuration."
+                )
+            )
 
 
 @router.get("/", include_in_schema=False)
 async def phone():
-    return FileResponse(Path(__file__).with_name("index.html"))
+    return FileResponse(
+        Path(__file__).with_name("index.html"), headers={"Cache-Control": "no-cache"}
+    )
 
 
-@router.post("/api/offer", include_in_schema=False)
-async def offer(request: SmallWebRTCRequest, session: str = Depends(browser_session)):
-    if request.type != "offer" or request.pc_id:
-        raise HTTPException(400, "Expected a new WebRTC offer.")
-
-    async def start(peer):
-        task = asyncio.create_task(run_call(peer, session))
-        calls.add(task)
-        task.add_done_callback(calls.discard)
-
-    return await peers.handle_web_request(request, start)
+@router.post("/api/call")
+async def start_call(request: Request, session: str = Depends(browser_session)):
+    origin = request.headers.get("origin")
+    host = request.headers.get("host")
+    if (
+        origin not in (f"https://{host}", f"http://{host}")
+        or request.headers.get("x-voice-call") != "1"
+    ):
+        raise HTTPException(403, "Start the call from the reception page.")
+    if not os.getenv("DAILY_API_KEY", "").strip():
+        raise HTTPException(503, "Daily is not configured.")
+    if calls:
+        raise HTTPException(
+            409, "Reception is on another call. Please try again shortly."
+        )
+    credentials = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(host_call(session, credentials))
+    calls.add(task)
+    task.add_done_callback(calls.discard)
+    try:
+        return await asyncio.wait_for(credentials, timeout=40)
+    except TimeoutError:
+        task.cancel()
+        raise HTTPException(504, "Daily took too long to connect.") from None
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
 
 
 app.include_router(router)
