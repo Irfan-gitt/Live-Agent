@@ -34,8 +34,8 @@
   <div id="log" role="log"></div>
   <audio id="speaker" autoplay playsinline></audio>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/@daily-co/daily-js@0.96.0/dist/daily.js"
-  integrity="sha384-0dRCnnIMUH2RmHCY6heTr8jiD8kZK7huHBy7cws1H+l658DnDcYflisgNPSyXWXa"
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.26.3/dist/livekit-client.umd.min.js"
+  integrity="sha384-aX65yraO8QS/oFwfZYrwxwYQNOd5fnZLlEeTht+DzWet1pPZsczbP7Ha9FaRWYnY"
   crossorigin="anonymous"></script>
 <script>
 const select = id => document.getElementById(id)
@@ -85,25 +85,20 @@ async function end(s, reason = 'Call ended') {
   call.className = ''
   call.textContent = 'Start call'
   statusLine.textContent = reason
+  s.mic?.stop()
+  s.remote?.detach(speaker)
   speaker.srcObject = null
   speaker.controls = false
   try {
-    await s.daily?.leave()
-  } catch {} finally {
-    await s.daily?.destroy().catch(() => {})
+    await s.room?.disconnect()
+  } finally {
     call.disabled = false
   }
 }
 
-function attach(s, participant, track) {
-  if (session !== s || participant?.session_id !== s.bot || track?.kind !== 'audio') return
-  speaker.srcObject = new MediaStream([track])
-  speaker.play().catch(() => { if (session === s) speaker.controls = true })
-}
-
 async function start() {
-  if (!navigator.mediaDevices || !window.Daily) {
-    statusLine.textContent = 'Use HTTPS or localhost and allow the Daily SDK to load.'
+  if (!navigator.mediaDevices || !window.LivekitClient) {
+    statusLine.textContent = 'Use HTTPS or localhost and allow the LiveKit SDK to load.'
     return
   }
   const s = session = {abort: new AbortController()}
@@ -113,17 +108,27 @@ async function start() {
   call.className = 'active'
   statusLine.textContent = 'Allow microphone access to connect...'
   try {
-    const daily = s.daily = Daily.createCallObject({videoSource: false, startVideoOff: true})
-    daily.on('track-started', e => attach(s, e.participant, e.track))
-    daily.on('app-message', e => {
-      if (session === s && e.fromId === s.bot && e.data) receive(s, e.data)
+    const {Room, RoomEvent, Track, createLocalAudioTrack} = LivekitClient
+    const room = s.room = new Room()
+    const decoder = new TextDecoder()
+    room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      if (session !== s || participant.identity !== s.bot || track.kind !== Track.Kind.Audio) return
+      s.remote = track
+      track.attach(speaker)
+      speaker.play().catch(() => { if (session === s) speaker.controls = true })
     })
-    daily.on('participant-left', () => end(s, 'Reception disconnected. Please call again.'))
-    daily.on('left-meeting', () => end(s))
-    daily.on('error', () => end(s, 'Daily could not connect. Check your network and microphone.'))
-    daily.on('camera-error', () => end(s, 'Allow microphone access and try again.'))
-    await daily.startCamera({videoSource: false, startAudioOff: false})
-    if (session !== s) return
+    room.on(RoomEvent.DataReceived, (data, participant) => {
+      if (session === s && participant?.identity === s.bot) {
+        receive(s, JSON.parse(decoder.decode(data)))
+      }
+    })
+    room.on(RoomEvent.ParticipantDisconnected, participant => {
+      if (participant.identity === s.bot) end(s, 'Reception disconnected. Please call again.')
+    })
+    room.on(RoomEvent.Disconnected, () => end(s, 'Call disconnected. Please try again.'))
+    const mic = await createLocalAudioTrack({echoCancellation: true, noiseSuppression: true, autoGainControl: true})
+    if (session !== s) return mic.stop()
+    s.mic = mic
     statusLine.textContent = 'Connecting to reception...'
     s.timeout = setTimeout(() => end(s, 'Connection timed out. Please try again.'), 60000)
     const response = await fetch('/api/call', {
@@ -131,11 +136,12 @@ async function start() {
     })
     const result = await response.json()
     if (!response.ok) return end(s, result.detail || 'Unable to start call.')
-    s.bot = result.botId
-    await daily.join({url: result.url, token: result.token, startVideoOff: true})
     if (session !== s) return
-    const bot = daily.participants()[s.bot]
-    if (bot) attach(s, bot, bot.tracks.audio.persistentTrack)
+    s.bot = result.botId
+    await room.connect(result.url, result.token)
+    if (session !== s) return room.disconnect()
+    await room.localParticipant.publishTrack(mic, {source: Track.Source.Microphone})
+    if (session !== s) return
     clearTimeout(s.timeout)
     mute.hidden = false
     mute.textContent = 'Mute'
@@ -149,11 +155,17 @@ async function start() {
   }
 }
 call.onclick = () => session ? end(session) : start()
-mute.onclick = () => {
-  if (!session) return
-  const enabled = !session.daily.localAudio()
-  session.daily.setLocalAudio(enabled)
-  mute.textContent = enabled ? 'Mute' : 'Unmute'
+mute.onclick = async () => {
+  const s = session
+  if (!s?.mic) return
+  mute.disabled = true
+  try {
+    if (s.mic.isMuted) await s.mic.unmute()
+    else await s.mic.mute()
+    if (session === s) mute.textContent = s.mic.isMuted ? 'Unmute' : 'Mute'
+  } finally {
+    mute.disabled = false
+  }
 }
 window.onpagehide = () => { if (session) end(session) }
 </script>
