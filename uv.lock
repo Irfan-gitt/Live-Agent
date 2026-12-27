@@ -764,18 +764,6 @@ wheels = [
 ]
 
 [[package]]
-name = "daily-python"
-version = "0.40.0"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/45/82/dbed90c0cb23a303b27477ea41d385e21a3a9eb254299955340e29ca4e18/daily_python-0.40.0-cp39-abi3-macosx_13_0_arm64.whl", hash = "sha256:a0c32a24b981a1016003546bce50772a994beb7ff0c8644d4f63003114158d29", size = 12712425, upload-time = "2026-12-19T01:54:04.322Z" },
-    { url = "https://files.pythonhosted.org/packages/2f/85/365964efe2bce924a5601f08fb1622ab893860c38536a475f485958b14fd/daily_python-0.40.0-cp39-abi3-macosx_13_0_x86_64.whl", hash = "sha256:59521020ca039151d4c4442e3bbd75a1620f4bee1baf00f8027424b934ced778", size = 13942522, upload-time = "2026-12-19T01:54:07.707Z" },
-    { url = "https://files.pythonhosted.org/packages/7f/c3/9232cce85cfac8b76dff9172679ae5ee4ad2821053b95afe69f015bb4c83/daily_python-0.40.0-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:309886ea2dc2cf2ade326ff32578867485760962a94f38af858b2c79d5ecea37", size = 14459864, upload-time = "2026-12-19T01:54:10.438Z" },
-    { url = "https://files.pythonhosted.org/packages/03/c1/11232d06adbfa007a9c6776c21e5926063c103fd95a837d965b5c64f21aa/daily_python-0.40.0-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:57ef94cf9cab52ee7cab6ca47c644305325cbd608ec33d0deaae0766f7a71938", size = 15235707, upload-time = "2026-12-19T01:54:13.332Z" },
-    { url = "https://files.pythonhosted.org/packages/66/77/8b4a6f6477fe77dcc8c8843349a6eb0bc20c34534ecf0a4a974eeb5991f2/daily_python-0.40.0-cp39-abi3-win_amd64.whl", hash = "sha256:4ddc2c0a74e0644c6ad1e252ddaaf06500d5a40f74d1cec9a0bf23e5694e762c", size = 13879168, upload-time = "2026-12-19T01:54:16.619Z" },
-]
-
-[[package]]
 name = "dask"
 version = "2026.11.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1780,9 +1768,10 @@ dependencies = [
     { name = "langchain-openai" },
     { name = "langgraph" },
     { name = "langsmith" },
+    { name = "livekit-api" },
     { name = "mcp" },
     { name = "numpy" },
-    { name = "pipecat-ai", extra = ["daily"] },
+    { name = "pipecat-ai", extra = ["livekit"] },
     { name = "python-dotenv" },
     { name = "rank-bm25" },
     { name = "uvicorn" },
@@ -1834,11 +1823,12 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1,<2" },
     { name = "langgraph", specifier = ">=1.2.25" },
     { name = "langsmith", specifier = ">=0.4,<1" },
+    { name = "livekit-api", specifier = ">=1.0.5,<2" },
     { name = "matplotlib", marker = "extra == 'science'", specifier = ">=3.10.6" },
     { name = "mcp", specifier = ">=1.20,<2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "numpy", marker = "extra == 'science'", specifier = "<2" },
-    { name = "pipecat-ai", extras = ["daily"], specifier = ">=1.18.0,<1.19" },
+    { name = "pipecat-ai", extras = ["livekit"], specifier = ">=1.18.0,<1.19" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3,<4" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "rank-bm25", specifier = ">=0.2.2" },
@@ -1860,6 +1850,57 @@ provides-extras = ["hybrid-menu", "local-speech", "pretrained", "science", "post
 dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+]
+
+[[package]]
+name = "livekit"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiofiles" },
+    { name = "numpy" },
+    { name = "protobuf" },
+    { name = "types-protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/77/30/95598a50f44157241354b21f951d6e7372f84b41cbccaafd0be325469c11/livekit-1.4.0.tar.gz", hash = "sha256:4944a798f268287e6ec44854904f6e16750e04e9c8335d373771c8d21799a535", size = 419048, upload-time = "2026-12-18T16:29:11.652Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0f/51/d585e46a809a80f28c69489ba2d504dcf06d89ea1b30063b7a25317834a4/livekit-1.4.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:aa83c673a31c7a2cdfa3664ba895c6678524f5d62d0bb02d611b4a723b13257c", size = 10432248, upload-time = "2026-12-18T16:28:56.249Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/dd/2b3ec05cd2f71fac0e14ea00b940d730f93f05d3610fa95660fbd5bff42a/livekit-1.4.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:32016842a8d07df45756869505a934f5730a9d6ad736b7d8af7b10a0ccc23205", size = 9139055, upload-time = "2026-12-18T16:28:59.267Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/e1/a5ee21c00beefc64d1789d8c0cb9999fd8a4b0b1e373593f221e198eb1fd/livekit-1.4.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:8c30ef0f32ecfc9db09721c140583b04b696fcb0863481e81d7efd3ef0928ff7", size = 10232309, upload-time = "2026-12-18T16:29:01.995Z" },
+    { url = "https://files.pythonhosted.org/packages/14/ad/171807e50bd1d36e4589d18f47dd08a407f0a613525da8997a327d0b3dd2/livekit-1.4.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:ee7b808d74800ab0a86537214bf962608091a6b4c14f45ec46b7232dbfdb602d", size = 11489837, upload-time = "2026-12-18T16:29:04.562Z" },
+    { url = "https://files.pythonhosted.org/packages/da/cd/9a49c38bc3d77349d8e989a6ef02162fff3f4aa3bbd3f1cf04552bf7f27c/livekit-1.4.0-py3-none-win_amd64.whl", hash = "sha256:c26a6038277b1b159edd9535ba961d1a133fd6aca2ce8e90a2ece019a7f06b38", size = 10940275, upload-time = "2026-12-18T16:29:07.159Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/b6/52cfd87d66b991223470ab1f4d9db430df759aac793bca72e75a02b40d41/livekit-1.4.0-py3-none-win_arm64.whl", hash = "sha256:0fd7b1f471cdc97b87298840807130502217b87f8e7159490b17ffd70b6b93c8", size = 9088598, upload-time = "2026-12-18T16:29:09.55Z" },
+]
+
+[[package]]
+name = "livekit-api"
+version = "1.2.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "idna" },
+    { name = "livekit-protocol" },
+    { name = "multidict" },
+    { name = "protobuf" },
+    { name = "pyjwt" },
+    { name = "types-protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a7/da/8bbe928a297f0a3498dc358080e830785a4007c525454e9c81568f22f25b/livekit_api-1.2.3.tar.gz", hash = "sha256:79d8604a9d2bd41ab8e53ddb43348f7e0b3bd145567be963018d24089faa5c74", size = 23063, upload-time = "2026-11-14T01:13:56.972Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f5/2d/b92adefa81fb4af96b60e7b5a781e452ff41902d13fd4ec774620da36740/livekit_api-1.2.3-py3-none-any.whl", hash = "sha256:9f832cf1ad2b6b41e4ef183cd8d6cfdc97967e0ef82d4e7c982db87ed86fc9da", size = 28757, upload-time = "2026-11-14T01:13:55.384Z" },
+]
+
+[[package]]
+name = "livekit-protocol"
+version = "1.1.32"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "protobuf" },
+    { name = "types-protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3f/09/3fa7a365894c444773f32e9ef483b0c9e4642891c77b85174d130165a308/livekit_protocol-1.1.32.tar.gz", hash = "sha256:2b2af25d16e65da64b9b16fec8d773a66107bf9c22db58d1ede5f156f42c98a7", size = 135835, upload-time = "2026-11-14T01:13:57.329Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d3/9c/028db5523b4434f98a96079fe5bef51919e290d5ada830c207aec01db7f9/livekit_protocol-1.1.32-py3-none-any.whl", hash = "sha256:f86e104b7a84e743f7e382892d781df4f103eefdbfb24520359158f9c427e032", size = 163639, upload-time = "2026-11-14T01:13:55.948Z" },
 ]
 
 [[package]]
@@ -2922,8 +2963,11 @@ wheels = [
 ]
 
 [package.optional-dependencies]
-daily = [
-    { name = "daily-python" },
+livekit = [
+    { name = "livekit" },
+    { name = "livekit-api" },
+    { name = "pyjwt" },
+    { name = "tenacity" },
 ]
 
 [[package]]
@@ -4647,6 +4691,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/cd/ae/d16f70d81ccc38f0dd346be128b9f1698b8890d1e3bda87fe88e1d8c04c2/turbo_seti-2.3.2.tar.gz", hash = "sha256:aa74855d0b8c6ce5c6f6829d3a46d52a1a28813b9c5522546d8b6338e20f826a", size = 182381, upload-time = "2022-05-25T21:17:30.62Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9c/65/222f61f73e1f1fe27fd245105c0c67d3bc5d77b7fe7ad978d58758c1facc/turbo_seti-2.3.2-py2.py3-none-any.whl", hash = "sha256:f42ef8af1fa5ac4a55290b5852068f10f191986108bd31b8c90c901208f6101a", size = 175161, upload-time = "2022-05-25T21:17:27.855Z" },
+]
+
+[[package]]
+name = "types-protobuf"
+version = "7.37.0.20261227"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/6f/2e8a78fac77d9185baa38433f15d4882bc31c01377c5e873867764d6130f/types_protobuf-7.37.0.20261227.tar.gz", hash = "sha256:6d1478cd9d961d04e5933623f4f9d9f47076a88590e49ae34fcd7e4a36fb51ae", size = 72185, upload-time = "2026-12-27T07:55:31.168Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ff/9e/2ef8f0dbb720feb8878b72694b097822bc49213348ee2956e637c891e3d7/types_protobuf-7.37.0.20261227-py3-none-any.whl", hash = "sha256:1ee0f0ff11c320ee7427c581fd06fed15f88068518e6ec247f74524e47f36fb6", size = 90448, upload-time = "2026-12-27T07:55:29.894Z" },
 ]
 
 [[package]]
