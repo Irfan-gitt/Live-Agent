@@ -111,8 +111,17 @@ async function start() {
     const {Room, RoomEvent, Track, createLocalAudioTrack} = LivekitClient
     const room = s.room = new Room()
     const decoder = new TextDecoder()
+    room.on(RoomEvent.Reconnecting, () => {
+      if (session === s) statusLine.textContent = 'Reconnecting audio...'
+    })
+    room.on(RoomEvent.Reconnected, () => {
+      if (session !== s) return
+      statusLine.textContent = 'Connected - Speak anytime'
+      if (s.remote) speaker.play().catch(() => { if (session === s) speaker.controls = true })
+    })
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (session !== s || participant.identity !== s.bot || track.kind !== Track.Kind.Audio) return
+      s.remote?.detach(speaker)
       s.remote = track
       track.attach(speaker)
       speaker.play().catch(() => { if (session === s) speaker.controls = true })
@@ -123,7 +132,9 @@ async function start() {
       }
     })
     room.on(RoomEvent.ParticipantDisconnected, participant => {
-      if (participant.identity === s.bot) end(s, 'Reception disconnected. Please call again.')
+      if (participant.identity === s.bot && room.state === 'connected') {
+        end(s, 'Reception disconnected. Please call again.')
+      }
     })
     room.on(RoomEvent.Disconnected, () => end(s, 'Call disconnected. Please try again.'))
     const mic = await createLocalAudioTrack({echoCancellation: true, noiseSuppression: true, autoGainControl: true})
