@@ -15,6 +15,8 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputTransportMessageUrgentFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -34,7 +36,7 @@ from resturant.voice.rooms import BOT, CALL_SECONDS, GUEST, configured, private_
 from resurant_api.booking_access import browser_session, current_session
 from resurant_api.main import app
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("uvicorn.error")
 calls = set()
 
 
@@ -61,6 +63,8 @@ class VoiceCall(FrameProcessor):
         self.agent = new_agent()
         self.config = {"configurable": {"thread_id": uuid4().hex, "voice": True}}
         self.reply = None
+        self.turn_active = False
+        self.audio_seconds = 0.0
         self.speech = SpeechFallback(self.send)
 
     def send(self, event, text=""):
@@ -77,16 +81,36 @@ class VoiceCall(FrameProcessor):
             log.info("Voice pipeline received its first microphone frame")
         await self.speech.receive(frame.audio, self.on_event)
 
+    async def begin_speech(self):
+        if self.turn_active:
+            return
+        self.turn_active = True
+        if self.reply is not None:
+            log.info("Guest speech confirmed. Clearing previous reply audio.")
+            await self.stop_reply()
+            await self.broadcast_interruption()
+        await self.push_frame(UserStartedSpeakingFrame())
+        self.send("listening")
+
     async def on_event(self, kind, text="", audio=None):
         if kind == "turn.start":
             self.speech.warm_up()
-            await self.stop_reply()
-            await self.broadcast_interruption()
-            await self.push_frame(UserStartedSpeakingFrame())
-            self.send("listening")
-        elif kind == "turn.update" and text:
+            # A start alone can be noise. Wait for words before flushing playback.
+            if self.reply is None:
+                await self.begin_speech()
+            return
+        if kind not in ("turn.update", "turn.end"):
+            return
+        # The fallback uses Silero's speech decision and has no partial transcripts.
+        if text.strip() or audio is not None:
+            await self.begin_speech()
+        if kind == "turn.update" and text:
             self.send("partial", text)
         elif kind == "turn.end":
+            if not self.turn_active:
+                log.info("Ignored empty speech event during reply")
+                return
+            self.turn_active = False
             await self.push_frame(UserStoppedSpeakingFrame())
             if audio is not None:
                 self.reply = asyncio.create_task(self.transcribe_and_reply(audio))
@@ -127,10 +151,16 @@ class VoiceCall(FrameProcessor):
             current_session.reset(token)
         reply = result["messages"][-1].text
         self.send("token", reply)
+        self.audio_seconds = 0.0
+        await self.push_frame(TTSStartedFrame())
         await self.speech.speak(reply, self.play)
+        # Flush any partial output chunk before Pipecat's silence timer discards it.
+        await self.push_frame(TTSStoppedFrame())
+        log.info("Reply sent to playback queue: %.2fs of audio", self.audio_seconds)
 
     async def play(self, audio, rate):
         await self.push_frame(TTSAudioRawFrame(audio, rate, 1))
+        self.audio_seconds += len(audio) / (2 * rate)
 
     async def stop_reply(self):
         if self.reply:
@@ -150,7 +180,7 @@ async def run_call(url, name, bot_token, guest_token, session, credentials):
         bot_token,
         name,
         LiveKitParams(
-            audio_out_queue_size_ms=100,
+            audio_out_queue_size_ms=250,
             audio_in_enabled=True,
             audio_out_enabled=True,
             audio_in_user_tracks=True,
