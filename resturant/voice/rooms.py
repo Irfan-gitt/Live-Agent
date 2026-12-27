@@ -1,71 +1,69 @@
-"""Short-lived Daily rooms. Only the guest credential crosses the browser boundary."""
+"""Private, two-participant LiveKit rooms scoped to one reception call."""
 
 import logging
 import os
-import time
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from uuid import uuid4
 
-import httpx
+from aiohttp import ClientError
+from livekit import api
 
 log = logging.getLogger(__name__)
 CALL_SECONDS = 600
+BOT = "reception"
+GUEST = "guest"
 
 
-async def meeting_token(client, room, role, expires):
-    result = await client.post(
-        "meeting-tokens",
-        json={
-            "properties": {
-                "room_name": room,
-                "exp": expires,
-                "eject_at_token_exp": True,
-                "user_name": role,
-                "user_id": role,
-                "is_owner": False,
-                "start_video_off": True,
-                "enable_screenshare": False,
-                "permissions": {"canSend": ["audio"], "canAdmin": False},
-            }
-        },
+def configured():
+    return all(
+        os.getenv(key, "").strip()
+        for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
     )
-    result.raise_for_status()
-    return result.json()["token"]
+
+
+def meeting_token(room, identity):
+    # Expiry limits initial admission. The server separately limits call length.
+    grants = api.VideoGrants(
+        room_join=True,
+        room=room,
+        can_subscribe=True,
+        can_publish=True,
+        can_publish_sources=["microphone"],
+        can_publish_data=identity == BOT,
+    )
+    return (
+        api.AccessToken()
+        .with_identity(identity)
+        .with_grants(grants)
+        .with_ttl(timedelta(seconds=90))
+        .to_jwt()
+    )
 
 
 @asynccontextmanager
 async def private_room():
     name = "reception-" + uuid4().hex
-    expires = int(time.time()) + CALL_SECONDS
-    headers = {"Authorization": "Bearer " + os.environ["DAILY_API_KEY"].strip()}
-    async with httpx.AsyncClient(
-        base_url="https://api.daily.co/v1/", headers=headers, timeout=8
-    ) as client:
-        try:
-            result = await client.post(
-                "rooms",
-                json={
-                    "name": name,
-                    "privacy": "private",
-                    "properties": {
-                        "max_participants": 2,
-                        "exp": expires,
-                        "eject_at_room_exp": True,
-                        "enable_knocking": False,
-                        "enable_screenshare": False,
-                        "start_video_off": True,
-                    },
-                },
+    async with api.LiveKitAPI() as client:
+        await client.room.create_room(
+            api.CreateRoomRequest(
+                name=name,
+                max_participants=2,
+                empty_timeout=60,
+                departure_timeout=10,
             )
-            result.raise_for_status()
-            url = result.json()["url"]
-            bot = await meeting_token(client, name, "Reception", expires)
-            guest = await meeting_token(client, name, "Guest", expires)
-            yield url, bot, guest
+        )
+        try:
+            yield (
+                os.environ["LIVEKIT_URL"],
+                name,
+                meeting_token(name, BOT),
+                meeting_token(name, GUEST),
+            )
         finally:
             try:
-                result = await client.delete(f"rooms/{name}", timeout=4)
-                if result.status_code != 404:
-                    result.raise_for_status()
-            except httpx.HTTPError:
-                log.warning("Daily cleanup failed. Room expiry remains active.")
+                await client.room.delete_room(api.DeleteRoomRequest(room=name))
+            except (api.TwirpError, ClientError, TimeoutError):
+                log.warning(
+                    "LiveKit room cleanup failed. Empty-room expiry remains active."
+                )
