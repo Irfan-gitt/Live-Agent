@@ -2,15 +2,15 @@
 
 import asyncio
 import logging
-import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
-import httpx
+from aiohttp import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
+from livekit import api
 from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputTransportMessageUrgentFrame,
@@ -21,7 +21,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameProcessor
-from pipecat.transports.daily.transport import DailyParams, DailyTransport
+from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
 from pipecat.workers.runner import WorkerRunner
 
 project_root = str(Path(__file__).resolve().parents[2])
@@ -30,7 +30,7 @@ if project_root not in sys.path:
 
 from resturant.fallback import SpeechFallback
 from resturant.main import new_agent
-from resturant.voice.rooms import CALL_SECONDS, private_room
+from resturant.voice.rooms import BOT, CALL_SECONDS, GUEST, configured, private_room
 from resurant_api.booking_access import browser_session, current_session
 from resurant_api.main import app
 
@@ -144,12 +144,13 @@ class VoiceCall(FrameProcessor):
         await super().cleanup()
 
 
-async def run_call(url, bot_token, guest_token, session, credentials):
-    transport = DailyTransport(
+async def run_call(url, name, bot_token, guest_token, session, credentials):
+    transport = LiveKitTransport(
         url,
         bot_token,
-        "Reception",
-        DailyParams(
+        name,
+        LiveKitParams(
+            audio_out_queue_size_ms=100,
             audio_in_enabled=True,
             audio_out_enabled=True,
             audio_in_user_tracks=True,
@@ -169,38 +170,25 @@ async def run_call(url, bot_token, guest_token, session, credentials):
     await runner.add_workers(worker)
     guest_present = asyncio.Event()
 
-    @transport.event_handler("on_joined")
-    async def joined(transport, data):
+    @transport.event_handler("on_connected")
+    async def joined(transport):
         if not credentials.done():
-            credentials.set_result(
-                {
-                    "url": url,
-                    "token": guest_token,
-                    "botId": data["participants"]["local"]["id"],
-                }
-            )
+            credentials.set_result({"url": url, "token": guest_token, "botId": BOT})
 
-    @transport.event_handler("on_participant_joined")
-    async def connected(transport, participant):
-        guest_present.set()
+    @transport.event_handler("on_participant_connected")
+    async def connected(transport, participant_id):
+        if participant_id == GUEST:
+            guest_present.set()
 
-    @transport.event_handler("on_participant_left")
-    async def disconnected(transport, participant, reason):
-        await worker.cancel()
+    @transport.event_handler("on_participant_disconnected")
+    async def disconnected(transport, participant_id):
+        if participant_id == GUEST:
+            await worker.cancel()
 
-    @transport.event_handler("on_error")
-    async def failed(transport, error):
-        if "account-missing-payment-method" in str(error):
-            log.error(
-                "Daily refused the bot connection. Check the Daily account payment method."
-            )
-        if not credentials.done():
-            credentials.set_exception(
-                HTTPException(
-                    502, "Reception could not join Daily. Please contact staff."
-                )
-            )
-        await worker.cancel()
+    @transport.event_handler("on_disconnected")
+    async def left(transport):
+        if not running.done():
+            await worker.cancel()
 
     async def forward():
         while True:
@@ -226,18 +214,18 @@ async def run_call(url, bot_token, guest_token, session, credentials):
 
 async def host_call(session, credentials):
     try:
-        async with private_room() as (url, bot, guest):
+        async with private_room() as (url, name, bot, guest):
             async with asyncio.timeout(CALL_SECONDS):
-                await run_call(url, bot, guest, session, credentials)
-    except httpx.HTTPStatusError as error:
-        log.warning("Daily API returned HTTP %s", error.response.status_code)
-    except (httpx.HTTPError, KeyError, ValueError, RuntimeError, TimeoutError) as error:
-        log.error("Daily call failed (%s)", type(error).__name__)
+                await run_call(url, name, bot, guest, session, credentials)
+    except api.TwirpError as error:
+        log.warning("LiveKit room API failed (%s)", error.code)
+    except (ClientError, KeyError, ValueError, RuntimeError, TimeoutError) as error:
+        log.error("LiveKit call failed (%s)", type(error).__name__)
     finally:
         if not credentials.done():
             credentials.set_exception(
                 HTTPException(
-                    502, "Could not start the Daily call. Check server configuration."
+                    502, "Could not start the LiveKit call. Check server configuration."
                 )
             )
 
@@ -258,8 +246,8 @@ async def start_call(request: Request, session: str = Depends(browser_session)):
         or request.headers.get("x-voice-call") != "1"
     ):
         raise HTTPException(403, "Start the call from the reception page.")
-    if not os.getenv("DAILY_API_KEY", "").strip():
-        raise HTTPException(503, "Daily is not configured.")
+    if not configured():
+        raise HTTPException(503, "LiveKit is not configured.")
     if calls:
         raise HTTPException(
             409, "Reception is on another call. Please try again shortly."
@@ -272,7 +260,7 @@ async def start_call(request: Request, session: str = Depends(browser_session)):
         return await asyncio.wait_for(credentials, timeout=40)
     except TimeoutError:
         task.cancel()
-        raise HTTPException(504, "Daily took too long to connect.") from None
+        raise HTTPException(504, "LiveKit took too long to connect.") from None
     except asyncio.CancelledError:
         task.cancel()
         raise
